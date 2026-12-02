@@ -137,10 +137,7 @@ public partial class CaptioningDownloadOptionsViewModel : ViewModelBase
                 }
                 else
                 {
-                    // Non-tiered model — single fixed quant; the manager's
-                    // GetExpectedModelSize is the model alone, so we add the
-                    // expected mmproj separately via the resolved file size.
-                    required = _manager.GetExpectedModelSize(_modelType);
+                    required = CaptioningModelManager.GetExpectedTotalBytes(_modelType);
                 }
                 return $"Required: {FormatBytes(required)} (model + mmproj)";
             }
@@ -206,7 +203,7 @@ public partial class CaptioningDownloadOptionsViewModel : ViewModelBase
             }
             else
             {
-                required = _manager.GetExpectedModelSize(_modelType);
+                required = CaptioningModelManager.GetExpectedTotalBytes(_modelType);
             }
         }
         catch

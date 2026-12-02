@@ -1,3 +1,4 @@
+using DiffusionNexus.Domain.Models;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
@@ -145,9 +146,9 @@ public sealed class ManagedComfyUiBackend : IDiffusionBackend
     public static BackendCapabilities EngineCapabilities { get; } = new(new Dictionary<BackendFeature, string>
     {
         [BackendFeature.SamplerSelection] =
-            "The Diffusion Nexus Engine's workflow fixes the sampler and scheduler. Switch to Diffusion Nexus Core to choose them.",
+            "The Diffusion Nexus Engine's workflow fixes the sampler and scheduler. Switch to the " + LegacyEngineCore.Name + " to choose them.",
         [BackendFeature.Loras] =
-            "The Diffusion Nexus Engine cannot load LoRAs yet. Switch to Diffusion Nexus Core to use them.",
+            "The Diffusion Nexus Engine cannot load LoRAs yet. Switch to the " + LegacyEngineCore.Name + " to use them.",
         [BackendFeature.ControlNet] =
             "Control layers are not wired into the engine's workflow yet.",
     });
@@ -234,7 +235,7 @@ public sealed class ManagedComfyUiBackend : IDiffusionBackend
         {
             var refusal =
                 $"The Diffusion Nexus Engine can only generate with {Krea2Model.DisplayName}; " +
-                $"'{request.ModelKey}' runs on Diffusion Nexus Core. Switch the backend or the model.";
+                $"'{request.ModelKey}' runs on the {LegacyEngineCore.Name}. Switch the backend or the model.";
 
             Logger.Warning("Engine generation refused: {Reason}", refusal);
 

@@ -32,7 +32,7 @@ public sealed class LocalInferenceFeatureBackend : IFeatureBackend
     public BackendKind Kind => BackendKind.LocalInference;
 
     /// <inheritdoc />
-    public string DisplayName => "Diffusion Nexus Core";
+    public string DisplayName => LegacyEngineCore.Name;
 
     /// <inheritdoc />
     public async Task<FeatureReadinessResult> CheckFeatureAsync(Feature feature, CancellationToken ct = default)

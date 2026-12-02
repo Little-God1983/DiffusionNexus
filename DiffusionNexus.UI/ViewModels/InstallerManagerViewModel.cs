@@ -1,3 +1,4 @@
+using DiffusionNexus.Domain.Models;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using Avalonia.Threading;
@@ -1033,7 +1034,7 @@ public partial class InstallerManagerViewModel : ViewModelBase
         catch (Exception ex)
         {
             Serilog.Log.Error(ex, "Failed to open Diffusion Nexus Core captioning dialog");
-            await _dialogService.ShowMessageAsync("Legacy Engine Core (Deprecated)",
+            await _dialogService.ShowMessageAsync(LegacyEngineCore.TileName,
                 $"Could not open captioning models view: {ex.Message}");
         }
     }

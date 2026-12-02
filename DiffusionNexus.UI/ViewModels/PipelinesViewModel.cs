@@ -1,3 +1,4 @@
+using DiffusionNexus.Domain.Models;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -80,7 +81,7 @@ public partial class PipelinesViewModel : ViewModelBase
 
         // Only guided pipelines with a run screen get a gallery tile. Download-only model bundles
         // (e.g. Qwen-Image-2512, used directly in the Diffusion Canvas) set ShowInGallery=false; they
-        // are still installable from Installer Manager → Diffusion Nexus Core → Workloads.
+        // are still installable from the Workloads window (LegacyEngineCore.WorkloadsPath).
         foreach (var manifest in _manifestProvider.All().Where(m => m.ShowInGallery))
             Pipelines.Add(new PipelineTileViewModel(manifest));
 
@@ -205,7 +206,7 @@ public partial class PipelinesViewModel : ViewModelBase
             {
                 await ShowMessageAsync("No model folder",
                     "Pipeline models live in a Base Model Folder (configurable in Settings) or a ComfyUI installation's models folder.\n\n" +
-                    "Install this workload's models via Installer Manager → Diffusion Nexus Core → Workloads, then try again.");
+                    $"Install this workload's models via {LegacyEngineCore.WorkloadsPath}, then try again.");
                 SetStatus(tile, PipelineStatus.NotInstalled, "No model folder yet");
                 return;
             }
@@ -222,8 +223,8 @@ public partial class PipelinesViewModel : ViewModelBase
             var missingNames = string.Join("\n", readiness.Missing.Select(m => $"  • {m.Name}"));
             await ShowMessageAsync(tile.Title,
                 $"This pipeline still needs {readiness.Missing.Count} asset(s):\n\n{missingNames}\n\n" +
-                "Install them from the Installer Manager → Diffusion Nexus Core → Workloads → " +
-                $"the \"Pipelines\" tab → \"{tile.Title}\" → Details.");
+                $"Install them from {LegacyEngineCore.WorkloadsPath} → " +
+                $"the \"{LegacyEngineCore.WorkflowsTab}\" tab → \"{tile.Title}\" → Details.");
         }
         catch (Exception ex)
         {

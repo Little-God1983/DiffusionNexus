@@ -52,7 +52,7 @@
                 </ComboBox.ItemTemplate>
               </ComboBox>
 
-              <!-- Feature readiness status. Hidden for the Diffusion Nexus Core backend,
+              <!-- Feature readiness status. Hidden for the Legacy Engine Core backend,
                    which has no ComfyUI dependency. IsVisible is bound against the tab
                    viewmodel via the ancestor UserControl since the panel's own
                    DataContext is Readiness. -->
@@ -71,7 +71,7 @@
                 <!-- Each model entry shows live status + a small inline hint
                      pointing at the Installer Manager when not Ready. All
                      captioning model downloads are managed from one place
-                     (Installer Manager → Diffusion Nexus Core → Workloads)
+                     (LegacyEngineCore.WorkloadsPath)
                      so the tab here is purely a selector. -->
 
                 <!-- LLaVA -->
@@ -89,7 +89,7 @@
                              Text="↳ Download via Installer Manager"
                              Foreground="#FFC107" FontSize="11"
                              VerticalAlignment="Center"
-                             ToolTip.Tip="Captioning models are downloaded from the Installer Manager: Diffusion Nexus Core → Workloads."
+                             ToolTip.Tip="{x:Static vm:CaptioningTabViewModel.ModelsHint}"
                              IsVisible="{Binding IsLlavaMissing}"/>
                 </Grid>
 
@@ -108,7 +108,7 @@
                              Text="↳ Download via Installer Manager"
                              Foreground="#FFC107" FontSize="11"
                              VerticalAlignment="Center"
-                             ToolTip.Tip="Captioning models are downloaded from the Installer Manager: Diffusion Nexus Core → Workloads."
+                             ToolTip.Tip="{x:Static vm:CaptioningTabViewModel.ModelsHint}"
                              IsVisible="{Binding IsQwenMissing}"/>
                 </Grid>
 
@@ -127,7 +127,7 @@
                              Text="↳ Download via Installer Manager"
                              Foreground="#FFC107" FontSize="11"
                              VerticalAlignment="Center"
-                             ToolTip.Tip="Captioning models are downloaded from the Installer Manager: Diffusion Nexus Core → Workloads."
+                             ToolTip.Tip="{x:Static vm:CaptioningTabViewModel.ModelsHint}"
                              IsVisible="{Binding IsQwen3Missing}"/>
                 </Grid>
 
@@ -150,7 +150,7 @@
                              Text="↳ Download via Installer Manager"
                              Foreground="#FFC107" FontSize="11"
                              VerticalAlignment="Center"
-                             ToolTip.Tip="Captioning models are downloaded from the Installer Manager: Diffusion Nexus Core → Workloads."
+                             ToolTip.Tip="{x:Static vm:CaptioningTabViewModel.ModelsHint}"
                              IsVisible="{Binding IsModelMissing}"/>
                 </Grid>
 
@@ -169,7 +169,7 @@
                              Text="↳ Download via Installer Manager"
                              Foreground="#FFC107" FontSize="11"
                              VerticalAlignment="Center"
-                             ToolTip.Tip="Captioning models are downloaded from the Installer Manager: Diffusion Nexus Core → Workloads."
+                             ToolTip.Tip="{x:Static vm:CaptioningTabViewModel.ModelsHint}"
                              IsVisible="{Binding IsModelMissing}"/>
                 </Grid>
 
@@ -177,7 +177,7 @@
                      the user has somewhere to look even before they realise
                      the per-row banner means "go elsewhere". -->
                 <Border Background="#2A2A2A" CornerRadius="4" Padding="8,6">
-                  <TextBlock Text="Captioning models are managed from the Installer Manager → Diffusion Nexus Core → Workloads."
+                  <TextBlock Text="{x:Static vm:CaptioningTabViewModel.ModelsHint}"
                              FontSize="11" Foreground="#BBBBBB" TextWrapping="Wrap"/>
                 </Border>
               </StackPanel>

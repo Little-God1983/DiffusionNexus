@@ -1,3 +1,4 @@
+using DiffusionNexus.Domain.Models;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
@@ -49,7 +50,7 @@ public sealed class StableDiffusionCppBackend : IDiffusionBackend, IDisposable
     }
 
     /// <inheritdoc />
-    public string DisplayName => "Diffusion Nexus Core";
+    public string DisplayName => LegacyEngineCore.Name;
 
     /// <summary>The catalog of models discovered under the configured ComfyUI root.</summary>
     public IModelCatalog Catalog => _catalog;
@@ -71,7 +72,7 @@ public sealed class StableDiffusionCppBackend : IDiffusionBackend, IDisposable
     public static BackendCapabilities LocalCapabilities { get; } = new(new Dictionary<BackendFeature, string>
     {
         [BackendFeature.ControlNet] =
-            "Diffusion Nexus Core has no ControlNet path for these models. Switch to the Diffusion Nexus Engine to use control layers.",
+            "The " + LegacyEngineCore.Name + " has no ControlNet path for these models. Switch to the Diffusion Nexus Engine to use control layers.",
         [BackendFeature.MidSampleInterrupt] =
             "Cancelling stops the batch, but the image already sampling finishes on the GPU before it is discarded.",
     });

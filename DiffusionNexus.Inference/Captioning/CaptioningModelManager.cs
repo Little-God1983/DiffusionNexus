@@ -1,4 +1,5 @@
 using DiffusionNexus.Domain.Enums;
+using DiffusionNexus.Domain.Models;
 using DiffusionNexus.Domain.Services;
 using DiffusionNexus.Domain.Utilities;
 using Serilog;
@@ -630,6 +631,18 @@ public sealed class CaptioningModelManager
     }
 
     /// <summary>
+    /// Total bytes a download fetches (model + mmproj) for a model without VRAM tiers. The
+    /// counterpart of <see cref="GetExpectedTierTotalBytes"/>.
+    /// </summary>
+    public static long GetExpectedTotalBytes(CaptioningModelType modelType) => modelType switch
+    {
+        CaptioningModelType.LLaVA_v1_6_34B => ExpectedLLaVaSizeBytes + ExpectedLLaVaClipSizeBytes,
+        CaptioningModelType.Qwen2_5_VL_7B => ExpectedQwen25VLSizeBytes + ExpectedQwen25VLClipSizeBytes,
+        CaptioningModelType.Qwen3_VL_8B => ExpectedQwen3VLSizeBytes + ExpectedQwen3VLClipSizeBytes,
+        _ => throw new ArgumentOutOfRangeException(nameof(modelType))
+    };
+
+    /// <summary>
     /// Gets the display name for a model type.
     /// </summary>
     public static string GetDisplayName(CaptioningModelType modelType) => modelType switch
@@ -648,8 +661,8 @@ public sealed class CaptioningModelManager
     public static string GetDescription(CaptioningModelType modelType) => modelType switch
     {
         CaptioningModelType.LLaVA_v1_6_34B => "High quality vision-language model. Excellent for detailed descriptions. Requires ~20GB disk space and significant GPU VRAM.",
-        CaptioningModelType.Qwen2_5_VL_7B => "Efficient vision-language model with strong performance. Good balance of quality and resource usage. Requires ~5GB disk space.",
-        CaptioningModelType.Qwen3_VL_8B => "Most powerful Qwen VLM. Features 256K context, visual agent capabilities, 3D grounding, and 32-language OCR. Requires ~5.5GB disk space.",
+        CaptioningModelType.Qwen2_5_VL_7B => "Efficient vision-language model with strong performance. Good balance of quality and resource usage. Requires ~6GB disk space.",
+        CaptioningModelType.Qwen3_VL_8B => "Most powerful Qwen VLM. Features 256K context, visual agent capabilities, 3D grounding, and 32-language OCR. Requires ~6GB disk space.",
         CaptioningModelType.Qwen3_VL_8B_Abliterated_Caption => "Uncensored Qwen3-VL 8B fine-tuned for general image captioning (mradermacher/Qwen3-VL-8B-Abliterated-Caption-it-GGUF). Picks a quantization based on your VRAM tier; 8 GB → Q4_K_M up to 24/32 GB → Q8_0.",
         CaptioningModelType.Qwen3_VL_8B_NSFW_Caption_V4 => "Qwen3-VL 8B fine-tuned specifically for NSFW image captioning (mradermacher/Qwen3-VL-8B-NSFW-Caption-V4-GGUF). Same VRAM-tier quantization picks as the Caption-it sibling.",
         _ => "Unknown model."
@@ -707,7 +720,7 @@ public sealed class CaptioningModelManager
         // Default Core folder — always first, always offered even if empty.
         results.Add(new DownloadDestination(
             _modelsBasePath,
-            $"Diffusion Nexus Core (default)\n{_modelsBasePath}",
+            $"{LegacyEngineCore.Name} (default)\n{_modelsBasePath}",
             _freeSpaceProbe(_modelsBasePath),
             IsDefault: true));
         seen.Add(_modelsBasePath);
