@@ -297,6 +297,10 @@ public partial class CivitaiBrowserViewModel : ObservableObject, IRecipeHost, ID
         // cancelling/clobbering it if the user got here first.
         Interlocked.Exchange(ref _searchStarted, 1);
 
+        // This search covers the typed text: a delayed one still waiting (text, then Enter within
+        // 400 ms) would cancel it, or load the same result a second time.
+        _debounceCts?.Cancel();
+
         _searchCts?.Cancel();
         _searchCts = new CancellationTokenSource();
         var ct = _searchCts.Token;
