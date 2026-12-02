@@ -17,12 +17,12 @@ public sealed class CaptioningModelManager
     // LLaVA v1.6 34B Model
     private const string LLaVaModelFileName = "llava-v1.6-34b.Q4_K_M.gguf";
     private const string LLaVaModelUrl = "https://huggingface.co/cjpais/llava-v1.6-34b-gguf/resolve/main/llava-v1.6-34b.Q4_K_M.gguf";
-    private const long ExpectedLLaVaSizeBytes = 20_000_000_000; // ~20GB
+    private const long ExpectedLLaVaSizeBytes = 20_658_710_784; // ~19.2GB
 
     // LLaVA CLIP Projector (required for vision)
     private const string LLaVaClipProjectorFileName = "mmproj-model-f16.gguf";
     private const string LLaVaClipProjectorUrl = "https://huggingface.co/cjpais/llava-v1.6-34b-gguf/resolve/main/mmproj-model-f16.gguf";
-    private const long ExpectedLLaVaClipSizeBytes = 600_000_000; // ~600MB
+    private const long ExpectedLLaVaClipSizeBytes = 699_985_504; // ~0.7GB
 
     // Qwen 2.5 VL 7B Model (unsloth public GGUF repo)
     private const string Qwen25VLModelFileName = "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf";
@@ -110,38 +110,38 @@ public sealed class CaptioningModelManager
         { (CaptioningModelType.Qwen3_VL_8B_NSFW_Caption_V4,  8), new VramTier( 8,
             "Qwen3-VL-8B-NSFW-Caption-V4.Q4_K_M.gguf",
             NsfwCaptionV4Base + "Qwen3-VL-8B-NSFW-Caption-V4.Q4_K_M.gguf",
-            4_680_000_000,
+            5_027_785_824,
             "Qwen3-VL-8B-NSFW-Caption-V4.mmproj-Q8_0.gguf",
             NsfwCaptionV4Base + "Qwen3-VL-8B-NSFW-Caption-V4.mmproj-Q8_0.gguf",
-            701_000_000) },
+            752_290_272) },
         { (CaptioningModelType.Qwen3_VL_8B_NSFW_Caption_V4, 12), new VramTier(12,
             "Qwen3-VL-8B-NSFW-Caption-V4.Q5_K_M.gguf",
             NsfwCaptionV4Base + "Qwen3-VL-8B-NSFW-Caption-V4.Q5_K_M.gguf",
-            5_450_000_000,
+            5_851_114_592,
             "Qwen3-VL-8B-NSFW-Caption-V4.mmproj-f16.gguf",
             NsfwCaptionV4Base + "Qwen3-VL-8B-NSFW-Caption-V4.mmproj-f16.gguf",
-            1_080_000_000) },
+            1_159_030_368) },
         { (CaptioningModelType.Qwen3_VL_8B_NSFW_Caption_V4, 16), new VramTier(16,
             "Qwen3-VL-8B-NSFW-Caption-V4.Q6_K.gguf",
             NsfwCaptionV4Base + "Qwen3-VL-8B-NSFW-Caption-V4.Q6_K.gguf",
-            6_260_000_000,
+            6_725_901_408,
             "Qwen3-VL-8B-NSFW-Caption-V4.mmproj-f16.gguf",
             NsfwCaptionV4Base + "Qwen3-VL-8B-NSFW-Caption-V4.mmproj-f16.gguf",
-            1_080_000_000) },
+            1_159_030_368) },
         { (CaptioningModelType.Qwen3_VL_8B_NSFW_Caption_V4, 24), new VramTier(24,
             "Qwen3-VL-8B-NSFW-Caption-V4.Q8_0.gguf",
             NsfwCaptionV4Base + "Qwen3-VL-8B-NSFW-Caption-V4.Q8_0.gguf",
-            8_110_000_000,
+            8_709_520_480,
             "Qwen3-VL-8B-NSFW-Caption-V4.mmproj-f16.gguf",
             NsfwCaptionV4Base + "Qwen3-VL-8B-NSFW-Caption-V4.mmproj-f16.gguf",
-            1_080_000_000) },
+            1_159_030_368) },
         { (CaptioningModelType.Qwen3_VL_8B_NSFW_Caption_V4, 32), new VramTier(32,
             "Qwen3-VL-8B-NSFW-Caption-V4.Q8_0.gguf",
             NsfwCaptionV4Base + "Qwen3-VL-8B-NSFW-Caption-V4.Q8_0.gguf",
-            8_110_000_000,
+            8_709_520_480,
             "Qwen3-VL-8B-NSFW-Caption-V4.mmproj-f16.gguf",
             NsfwCaptionV4Base + "Qwen3-VL-8B-NSFW-Caption-V4.mmproj-f16.gguf",
-            1_080_000_000) },
+            1_159_030_368) },
     };
 
     /// <summary>Canonical VRAM tiers offered for downloadable captioning models.</summary>
