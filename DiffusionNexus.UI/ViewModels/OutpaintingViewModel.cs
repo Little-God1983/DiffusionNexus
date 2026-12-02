@@ -755,7 +755,7 @@ public partial class OutpaintingViewModel : ObservableObject
                 ProgressDisplayText = "No Qwen Image GGUF model found";
                 StatusMessageChanged?.Invoke(this, lease.Mode == ComfyUiServerMode.Engine
                     ? "No Qwen Image 2512 GGUF model found on the Diffusion Nexus Engine. " +
-                      "Install Inpaint & Outpaint in Installation Manager → Diffusion Nexus Engine → Features."
+                      "Install Inpaint & Outpaint in Installer Manager → Diffusion Nexus Engine → Features."
                     : "No Qwen Image 2512 GGUF model found in ComfyUI. " +
                       "Please download a qwen-image-2512 GGUF variant (e.g. Q8_0, Q4_K_M) " +
                       "and place it in your ComfyUI diffusion_models folder.");
@@ -827,7 +827,7 @@ public partial class OutpaintingViewModel : ObservableObject
                     HasError = true;
                     ProgressDisplayText = "Qwen3-VL model files not found";
                     StatusMessageChanged?.Invoke(this, lease.Mode == ComfyUiServerMode.Engine
-                        ? "The Qwen3-VL GGUF model was not found. Install Outpaint Vision in Installation Manager → Diffusion Nexus Engine → Features."
+                        ? "The Qwen3-VL GGUF model was not found. Install Outpaint Vision in Installer Manager → Diffusion Nexus Engine → Features."
                         : "The Qwen3-VL GGUF model was not found in your ComfyUI. Open Installer Manager → Outpainting-Qwen 2512 to install it.");
                     return;
                 }

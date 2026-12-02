@@ -120,7 +120,7 @@ public class SettingsViewModelServerModeTests
     }
 
     [Theory]
-    [InlineData(null, false, "Not installed — install it in the Installation Manager")]
+    [InlineData(null, false, "Not installed — install it in the Installer Manager")]
     [InlineData(@"C:\Engine\ComfyUI", false, "Installed · not running (starts on first use)")]
     [InlineData(@"C:\Engine\ComfyUI", true, "Installed · running")]
     public async Task EngineStatus_DescribesInstallAndRunState(string? root, bool running, string expected)
@@ -132,7 +132,7 @@ public class SettingsViewModelServerModeTests
         vm.EngineStatusText.Should().Be(expected);
     }
 
-    private const string NotInstalledText = "Not installed — install it in the Installation Manager";
+    private const string NotInstalledText = "Not installed — install it in the Installer Manager";
 
     /// <summary>Loads with the Engine not installed yet, then lets the resolver find a root.</summary>
     private async Task<(SettingsViewModel Vm, DatasetEventAggregator Events)> LoadedBeforeInstallAsync()

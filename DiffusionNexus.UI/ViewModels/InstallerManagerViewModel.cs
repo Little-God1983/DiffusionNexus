@@ -1787,7 +1787,7 @@ public partial class InstallerManagerViewModel : ViewModelBase
     internal const string EngineOfferMessage =
         "The Diffusion Nexus Engine is installed. Use it from now on?\n\n" +
         "Inpaint, Outpaint (also with Vision) and Batch Upscale will run on it instead of your own ComfyUI. " +
-        "Each one needs its feature installed on the Engine first: Installation Manager → Diffusion Nexus Engine → Features.\n\n" +
+        "Each one needs its feature installed on the Engine first: Installer Manager → Diffusion Nexus Engine → Features.\n\n" +
         "You can change this any time in Settings → ComfyUI Server.";
 
     internal const string KeepMyComfyUiOption = "Keep my ComfyUI";

@@ -1057,7 +1057,7 @@ public partial class BatchUpscaleTabViewModel : ViewModelBase, IDialogServiceAwa
             {
                 CurrentProcessingStatus = VisionReadiness.IsEngineBackend
                     ? "The Qwen3-VL GGUF model was not found. Install Batch Upscale Vision in " +
-                      "Installation Manager → Diffusion Nexus Engine → Features."
+                      "Installer Manager → Diffusion Nexus Engine → Features."
                     : "The Qwen3-VL GGUF model was not found in your ComfyUI. Open Installer Manager → " +
                       "Upscaling-Z-Image-Turbo Vision to install it.";
                 Warn(CurrentProcessingStatus);

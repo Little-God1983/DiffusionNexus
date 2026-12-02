@@ -281,7 +281,7 @@ public sealed class NavigateToEngineFeaturesEventArgs : DatasetEventArgs
     public Engine.EngineFeature? Preselect { get; init; }
 
     /// <summary>
-    /// The Engine itself is not installed: open the Installation Manager so the user can install it,
+    /// The Engine itself is not installed: open the Installer Manager so the user can install it,
     /// without opening the Features dialog (which would only refuse).
     /// </summary>
     public bool InstallEngineOnly { get; init; }

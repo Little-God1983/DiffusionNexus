@@ -173,7 +173,7 @@ public sealed class ManagedComfyUiBackend : IDiffusionBackend
         {
             _installRoot = null;
             _missingRequirements.Add(
-                "The Diffusion Nexus Engine is not installed. Install it from the Installation Manager.");
+                "The Diffusion Nexus Engine is not installed. Install it from the Installer Manager.");
             return (false, null);
         }
 

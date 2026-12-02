@@ -1481,7 +1481,7 @@ public partial class App : Application
             {
                 if (installerManagerModule is not null)
                     mainViewModel.NavigateToModuleCommand.Execute(installerManagerModule);
-                // Engine not installed: the Installation Manager offers its install; the Features
+                // Engine not installed: the Installer Manager offers its install; the Features
                 // dialog would only refuse.
                 if (!e.InstallEngineOnly)
                     _ = installerManagerVm.OpenEngineFeaturesAsync(e.Preselect);

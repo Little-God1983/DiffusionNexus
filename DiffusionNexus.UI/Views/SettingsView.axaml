@@ -654,7 +654,7 @@
 
                 <!-- Engine selected -->
                 <StackPanel Spacing="6" IsVisible="{Binding !IsCustomUrlMode}">
-                  <TextBlock Text="The app installs and starts this ComfyUI itself. Choose what it can do in the Installation Manager → Diffusion Nexus Engine → Features."
+                  <TextBlock Text="The app installs and starts this ComfyUI itself. Choose what it can do in the Installer Manager → Diffusion Nexus Engine → Features."
                              FontSize="12" Opacity="0.7" TextWrapping="Wrap"/>
                   <StackPanel Orientation="Horizontal" Spacing="12">
                     <TextBlock Text="{Binding EngineStatusText}" FontSize="12" VerticalAlignment="Center"/>

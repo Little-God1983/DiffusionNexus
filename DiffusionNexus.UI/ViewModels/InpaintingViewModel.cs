@@ -495,7 +495,7 @@ public partial class InpaintingViewModel : ObservableObject
                 ProgressDisplayText = "No Qwen Image GGUF model found";
                 StatusMessageChanged?.Invoke(this, lease.Mode == ComfyUiServerMode.Engine
                     ? "No Qwen Image 2512 GGUF model found on the Diffusion Nexus Engine. " +
-                      "Install Inpaint & Outpaint in Installation Manager → Diffusion Nexus Engine → Features."
+                      "Install Inpaint & Outpaint in Installer Manager → Diffusion Nexus Engine → Features."
                     : "No Qwen Image 2512 GGUF model found in ComfyUI. " +
                       "Please download a qwen-image-2512 GGUF variant (e.g. Q8_0, Q4_K_M) " +
                       "and place it in your ComfyUI diffusion_models folder.");
