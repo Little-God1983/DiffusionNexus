@@ -9,7 +9,7 @@
         mc:Ignorable="d" d:DesignWidth="800" d:DesignHeight="560"
         x:Class="DiffusionNexus.UI.Views.Dialogs.CoreWorkloadsDialog"
         x:DataType="vm:CoreWorkloadsViewModel"
-        Title="{x:Static models:LegacyEngineCore.TileName}"
+        Title="{x:Static models:LegacyEngineCore.WorkloadsTitle}"
         Width="820" Height="560"
         WindowStartupLocation="CenterOwner"
         Background="#1E1E1E">

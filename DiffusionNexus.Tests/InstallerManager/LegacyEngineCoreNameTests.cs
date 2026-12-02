@@ -29,4 +29,17 @@ public sealed class LegacyEngineCoreNameTests
         InstallerPackageCardViewModel.CreateCoreCard().Name.Should().StartWith(backend.DisplayName);
         backend.DisplayName.Should().Be(LegacyEngineCore.Name);
     }
+
+    [Fact]
+    public void WhenWorkflowsAreDescribed_ThenNoneNamesTheCoreByItsOldName()
+    {
+        var folder = Path.Combine(AppContext.BaseDirectory, "TestData", "Pipelines");
+        var manifests = Directory.GetFiles(folder, "*.json");
+
+        manifests.Should().NotBeEmpty();
+        foreach (var manifest in manifests)
+        {
+            File.ReadAllText(manifest).Should().NotMatchRegex("(?i)diffusion ?nexus core", $"{Path.GetFileName(manifest)} is shown on screen");
+        }
+    }
 }

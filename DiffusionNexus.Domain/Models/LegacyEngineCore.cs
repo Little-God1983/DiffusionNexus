@@ -13,6 +13,9 @@ public static class LegacyEngineCore
     /// <summary>The name on its tile in the Installer Manager and in the window the tile opens.</summary>
     public const string TileName = Name + " (Deprecated)";
 
+    /// <summary>The title of the window the tile opens.</summary>
+    public const string WorkloadsTitle = TileName + " — Workloads";
+
     /// <summary>The way to the window its models are installed from.</summary>
     public const string WorkloadsPath = "Installer Manager → " + TileName + " → Workloads";
 

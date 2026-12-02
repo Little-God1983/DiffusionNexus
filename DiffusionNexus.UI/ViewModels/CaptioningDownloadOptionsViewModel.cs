@@ -155,7 +155,7 @@ public partial class CaptioningDownloadOptionsViewModel : ViewModelBase
         // does: "only 8.1 GB free — not enough" reads as nonsense next to an 8.0 GB model.
         { HasEnoughSpace: false } d =>
             $"⚠ The selected location has only {FormatBytes(d.FreeBytes)} free — this download needs " +
-            $"{FormatBytes(d.RequiredWithHeadroom)} (the model plus working headroom).",
+            $"{FormatBytes(d.RequiredWithHeadroom)} (model, mmproj and working headroom).",
         _ => string.Empty,
     };
 

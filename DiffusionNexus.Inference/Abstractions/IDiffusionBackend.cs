@@ -26,7 +26,7 @@ public interface IModelCatalog
 /// </summary>
 public interface IDiffusionBackend
 {
-    /// <summary>Human-readable name of this backend (e.g. <c>"Diffusion Nexus Core"</c>).</summary>
+    /// <summary>Human-readable name of this backend (e.g. <c>"Legacy Engine Core"</c>).</summary>
     string DisplayName { get; }
 
     /// <summary>The catalog of models this backend can run.</summary>

@@ -1,7 +1,7 @@
 {
   "id": "qwen-image-2512",
   "title": "Qwen-Image-2512 (Canvas)",
-  "description": "Local text-to-image model for the Diffusion Canvas: Qwen-Image-2512 run in 4 steps with the Lightning 4-step LoRA, rendered by the DiffusionNexus core. After install, select it in the Diffusion Canvas model dropdown.",
+  "description": "Local text-to-image model for the Diffusion Canvas: Qwen-Image-2512 run in 4 steps with the Lightning 4-step LoRA, rendered by the Legacy Engine Core. After install, select it in the Diffusion Canvas model dropdown.",
   "showInGallery": false,
   "assets": [
     {

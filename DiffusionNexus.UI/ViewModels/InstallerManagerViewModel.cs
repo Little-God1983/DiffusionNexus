@@ -1033,7 +1033,7 @@ public partial class InstallerManagerViewModel : ViewModelBase
         }
         catch (Exception ex)
         {
-            Serilog.Log.Error(ex, "Failed to open Diffusion Nexus Core captioning dialog");
+            Serilog.Log.Error(ex, "Failed to open the workloads dialog of the Legacy Engine Core");
             await _dialogService.ShowMessageAsync(LegacyEngineCore.TileName,
                 $"Could not open captioning models view: {ex.Message}");
         }
