@@ -1,3 +1,4 @@
+using DiffusionNexus.Domain.Models;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using Avalonia.Media.Imaging;
@@ -516,7 +517,7 @@ public partial class InstallerPackageCardViewModel : ViewModelBase
             throw new ArgumentException("Use the public constructor for database-backed packages.", nameof(forCore));
 
         Id = 0;
-        _name = "Legacy Engine Core (Deprecated)";
+        _name = LegacyEngineCore.TileName;
         _type = InstallerType.DiffusionNexusCore;
         _installationPath = string.Empty;
         _executablePath = null;

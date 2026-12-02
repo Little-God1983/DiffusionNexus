@@ -1,7 +1,7 @@
 {
   "id": "image-to-image",
   "title": "Image Edit",
-  "description": "Transform or edit images from a text prompt with FLUX.2-klein reference conditioning, rendered locally by the DiffusionNexus core (the same engine path as Anime-To-Real). Pick a dataset or drop in images, add up to 3 reference images and any LoRAs you like, describe the result, and generate.",
+  "description": "Transform or edit images from a text prompt with FLUX.2-klein reference conditioning, rendered locally by the Legacy Engine Core (the same engine path as Anime-To-Real). Pick a dataset or drop in images, add up to 3 reference images and any LoRAs you like, describe the result, and generate.",
   "showInGallery": true,
   "icon": "Icons/image-edit.jpg",
   "assets": [

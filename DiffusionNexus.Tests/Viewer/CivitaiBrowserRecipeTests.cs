@@ -132,6 +132,27 @@ public sealed class CivitaiBrowserRecipeTests : IDisposable
         queue.Jobs.Select(j => j.VersionId).Should().BeEquivalentTo([100, 200]);
     }
 
+    /// <summary>
+    /// Typing starts a search after 400 ms; Enter searches at once and has to stop that one. It did
+    /// not: the late search cancelled a slow lookup, or dropped the shown recipe and loaded it again.
+    /// </summary>
+    [Fact]
+    public async Task SearchNow_StopsTheDelayedSearchOfTheTypedText()
+    {
+        HasImage(7, 1, 100);
+        HasLora(100, 10);
+        var (vm, _) = Create();
+        await Search(vm, "https://civitai.com/images/7");
+        var shown = vm.Recipe;
+
+        var delayPassed = DateTime.UtcNow.AddMilliseconds(800);
+        PumpUntil(() => DateTime.UtcNow >= delayPassed);
+
+        shown.Should().NotBeNull();
+        vm.Recipe.Should().BeSameAs(shown);
+        _client.Verify(c => c.GetImagesAsync(It.IsAny<CivitaiImagesQuery>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     /// <summary>A pasted link ignores every filter, Show NSFW included (owner, 2026-10-28): nothing is hidden or swapped.</summary>
     [Fact]
     public async Task ShowNsfwOff_HidesNothingInTheRecipe()

@@ -102,7 +102,7 @@ public sealed class ComfyUiClientProvider : IComfyUiClientProvider
         if (!_looksInstalled(root))
         {
             const string notInstalled =
-                "Diffusion Nexus Engine is not installed. Install it in the Installation Manager.";
+                "Diffusion Nexus Engine is not installed. Install it in the Installer Manager.";
             Warn(EngineSource, notInstalled);
             throw new ComfyUiUnavailableException(notInstalled);
         }

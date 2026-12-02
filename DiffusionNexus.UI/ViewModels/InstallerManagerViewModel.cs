@@ -1,3 +1,4 @@
+using DiffusionNexus.Domain.Models;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using Avalonia.Threading;
@@ -1032,8 +1033,8 @@ public partial class InstallerManagerViewModel : ViewModelBase
         }
         catch (Exception ex)
         {
-            Serilog.Log.Error(ex, "Failed to open Diffusion Nexus Core captioning dialog");
-            await _dialogService.ShowMessageAsync("Legacy Engine Core (Deprecated)",
+            Serilog.Log.Error(ex, "Failed to open the workloads dialog of the Legacy Engine Core");
+            await _dialogService.ShowMessageAsync(LegacyEngineCore.TileName,
                 $"Could not open captioning models view: {ex.Message}");
         }
     }
@@ -1786,7 +1787,7 @@ public partial class InstallerManagerViewModel : ViewModelBase
     internal const string EngineOfferMessage =
         "The Diffusion Nexus Engine is installed. Use it from now on?\n\n" +
         "Inpaint, Outpaint (also with Vision) and Batch Upscale will run on it instead of your own ComfyUI. " +
-        "Each one needs its feature installed on the Engine first: Installation Manager → Diffusion Nexus Engine → Features.\n\n" +
+        "Each one needs its feature installed on the Engine first: Installer Manager → Diffusion Nexus Engine → Features.\n\n" +
         "You can change this any time in Settings → ComfyUI Server.";
 
     internal const string KeepMyComfyUiOption = "Keep my ComfyUI";

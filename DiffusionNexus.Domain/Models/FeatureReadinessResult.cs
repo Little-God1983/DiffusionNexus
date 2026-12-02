@@ -24,7 +24,7 @@ public sealed record FeatureReadinessResult
     public required bool IsReady { get; init; }
 
     /// <summary>
-    /// Human-readable name of the active backend (e.g. <c>"ComfyUI"</c>, <c>"Diffusion Nexus Core"</c>).
+    /// Human-readable name of the active backend (e.g. <c>"ComfyUI"</c>, <c>"Legacy Engine Core"</c>).
     /// </summary>
     public required string ActiveBackendName { get; init; }
 
