@@ -297,9 +297,13 @@ public class AIToolkitUpdateServiceTests : IDisposable
     [InlineData(true, "kernels")]
     [InlineData(false, "kernels")]
     [InlineData(false, "diffusers")]
-    public async Task WhenAPackageToUninstallHasNoRecordThenItIsRemovedByHand(bool withUv, string package)
+    [InlineData(true, "diffusers")]
+    [InlineData(true, "torch")]   // the requirements name it
+    [InlineData(false, "torch")]
+    public async Task WhenAPackageThatIsBroughtBackHasNoRecordThenItIsRemovedByHand(bool withUv, string package)
     {
-        // Neither uv nor pip can uninstall it, so every later update would stop there.
+        // Neither uv nor pip can uninstall it, so every later update would stop there. With the version
+        // that is asked for, uv even takes it for installed, and the update would be called a success.
         CreateToolkit(withUv);
         var info = InstallDistInfo($"{package}-0.19.1", withRecord: false);
         var code = Path.Combine(Path.GetDirectoryName(info)!, package);
@@ -465,6 +469,7 @@ public class AIToolkitUpdateServiceTests : IDisposable
         result.Success.Should().BeFalse();
         result.NewHash.Should().Be("bbbbbbb");
         result.Message.Should().Contain("packages were not updated").And.Contain(".venv");
+        result.IsUpToDate.Should().BeTrue("a second press would find no new code and call itself complete");
     }
 
     [Fact]
@@ -545,6 +550,24 @@ public class AIToolkitUpdateServiceTests : IDisposable
         result.Success.Should().BeTrue();
         runner.IndexOf(i => i.Arguments.Contains("pip uninstall") || i.Arguments.Contains("pip install"))
             .Should().Be(-1, "nothing would bring an uninstalled package back");
+    }
+
+    [Fact]
+    public async Task WhenAForkHasNoRequirementsFileThenItNeedsNeitherPipNorUv()
+    {
+        CreateToolkit(withUv: false, venv: ".venv");
+        File.Delete(Path.Combine(_root, "requirements.txt"));
+        // An update from when it still had one did not finish.
+        File.WriteAllText(Path.Combine(_root, ".venv", AIToolkitUpdateService.PackagesPendingMarker), string.Empty);
+        var head = HeadChangesResponder();
+        var runner = new RecordingProcessRunner(responder: (exe, args, dir) => args.Contains("-m pip") || exe == "uv"
+            ? new ProcessResult(1, string.Empty, "not found")
+            : head(exe, args, dir));
+
+        (await new AIToolkitUpdateService(runner).UpdateAsync(_root)).Success.Should().BeTrue("there is nothing to install");
+
+        (await new AIToolkitUpdateService(new RecordingProcessRunner(responder: NoChangesResponder()))
+            .CheckForUpdatesAsync(_root)).IsUpdateAvailable.Should().BeFalse("no press could ever finish it");
     }
 
     [Fact]
@@ -715,8 +738,10 @@ public class AIToolkitUpdateServiceTests : IDisposable
         File.Exists(Path.Combine(include, "Python.h")).Should().BeFalse("the next update has to try again");
     }
 
-    [Fact]
-    public async Task WhenTheHeadersCannotBeCopiedAndAPackageDoesNotFitThenTheResultNamesBoth()
+    [Theory]
+    [InlineData("pip check")]
+    [InlineData("pip install")]   // a package that has to be built may have failed because of the headers
+    public async Task WhenTheHeadersCannotBeCopiedAndThePackagesFailThenTheResultNamesBoth(string failingStep)
     {
         CreateToolkit(withUv: true);
         var answer = AnsweringInclude(Path.Combine(_root, "venv", "Scripts", "Include"));
@@ -724,7 +749,7 @@ public class AIToolkitUpdateServiceTests : IDisposable
         using var held = File.Open(Path.Combine(headers, "abstract.h"), FileMode.Open, FileAccess.Read, FileShare.None);
 
         var result = await new AIToolkitUpdateService(new RecordingProcessRunner(responder: (exe, args, dir) =>
-            args.EndsWith("pip check") ? new ProcessResult(1, string.Empty, "a requires b") : answer(exe, args, dir))).UpdateAsync(_root);
+            args.Contains(failingStep) ? new ProcessResult(1, string.Empty, "a requires b") : answer(exe, args, dir))).UpdateAsync(_root);
 
         result.Success.Should().BeFalse();
         result.Message.Should().Contain("a requires b").And.Contain("Python headers");

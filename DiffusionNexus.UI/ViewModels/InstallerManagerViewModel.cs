@@ -420,14 +420,23 @@ public partial class InstallerManagerViewModel : ViewModelBase
 
     // ── Card action handlers ──
 
+    /// <summary>
+    /// False, and says why, while an update changes the folder of this package: it would start from half
+    /// an environment and hold files the update has to replace. The Unified Console asks here too.
+    /// </summary>
+    public async Task<bool> MayLaunchAsync(int packageId)
+    {
+        if (FindCard(packageId) is not { } card
+            || _runningUpdates.FirstOrDefault(u => u.Concerns(card)) is not { } running)
+            return true;
+
+        await ShowWaitForUpdateAsync("Cannot Launch", running);
+        return false;
+    }
+
     private async Task OnLaunchRequestedAsync(InstallerPackageCardViewModel card)
     {
-        // It would start from half an environment and hold files the update has to replace.
-        if (_runningUpdates.FirstOrDefault(u => u.Concerns(card)) is { } running)
-        {
-            await ShowWaitForUpdateAsync("Cannot Launch", running);
-            return;
-        }
+        if (!await MayLaunchAsync(card.Id)) return;
 
         if (string.IsNullOrWhiteSpace(card.ExecutablePath))
         {
@@ -1947,10 +1956,13 @@ public partial class InstallerManagerViewModel : ViewModelBase
     {
         public InstallerPackageCardViewModel Card { get; set; } = card;
 
+        /// <summary>The folder it changes, also when the path of the package is edited meanwhile.</summary>
+        public string Folder { get; } = card.InstallationPath;
+
         public bool Concerns(InstallerPackageCardViewModel other) =>
             other.Id == Card.Id
-            || FolderPathMatch.Contains(Card.InstallationPath, other.InstallationPath)
-            || FolderPathMatch.Contains(other.InstallationPath, Card.InstallationPath);
+            || FolderPathMatch.Contains(Folder, other.InstallationPath)
+            || FolderPathMatch.Contains(other.InstallationPath, Folder);
     }
 
     // A card made while its package is updated shows that update from now on, and its end.
@@ -2033,7 +2045,7 @@ public partial class InstallerManagerViewModel : ViewModelBase
             UpdateResult result;
             try
             {
-                result = await service.UpdateAsync(update.Card.InstallationPath, progress);
+                result = await service.UpdateAsync(update.Folder, progress);
             }
             finally
             {

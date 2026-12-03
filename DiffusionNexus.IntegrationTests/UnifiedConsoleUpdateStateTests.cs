@@ -20,6 +20,7 @@ namespace DiffusionNexus.IntegrationTests;
 public class UnifiedConsoleUpdateStateTests
 {
     private readonly Mock<IInstallerUpdateService> _updates = new();
+    private readonly Mock<IUnitOfWork> _unitOfWork = new();
 
     private UnifiedConsoleViewModel CreateConsole()
     {
@@ -27,8 +28,7 @@ public class UnifiedConsoleUpdateStateTests
         logger.Setup(l => l.LogStream).Returns(Mock.Of<IObservable<LogEntry>>());
         logger.Setup(l => l.GetEntries(It.IsAny<LogCategory?>(), It.IsAny<LogLevel?>())).Returns([]);
 
-        var unitOfWork = new Mock<IUnitOfWork>();
-        unitOfWork.Setup(u => u.InstallerPackages.GetAllAsync(It.IsAny<CancellationToken>())).ReturnsAsync(
+        _unitOfWork.Setup(u => u.InstallerPackages.GetAllAsync(It.IsAny<CancellationToken>())).ReturnsAsync(
         [
             new InstallerPackage
             {
@@ -43,12 +43,34 @@ public class UnifiedConsoleUpdateStateTests
 
         var console = new UnifiedConsoleViewModel(logger.Object, Mock.Of<ITaskTracker>());
         console.InitializeInstanceManagement(new PackageProcessManager(),
-            new ServiceCollection().AddSingleton(unitOfWork.Object).AddSingleton(_updates.Object).BuildServiceProvider());
+            new ServiceCollection().AddSingleton(_unitOfWork.Object).AddSingleton(_updates.Object).BuildServiceProvider());
         Dispatcher.UIThread.RunJobs();
         return console;
     }
 
     private static InstallerUpdateStateEventArgs State(bool updating, bool available) => new(7, updating, available, null);
+
+    [AvaloniaTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Start_asks_whether_the_folder_is_being_updated(bool mayLaunch)
+    {
+        // The toolkit can be updated by another entry, so this tab itself is not "Updating".
+        var console = CreateConsole();
+        var asked = new List<int>();
+        console.SetLaunchGuard(id =>
+        {
+            asked.Add(id);
+            return Task.FromResult(mayLaunch);
+        });
+
+        console.LaunchInstanceCommand.Execute(console.InstanceTabs.Single());
+        Dispatcher.UIThread.RunJobs();
+
+        asked.Should().Equal(7);
+        _unitOfWork.Verify(u => u.InstallerPackages.GetByIdAsync(7, It.IsAny<CancellationToken>()),
+            mayLaunch ? Times.Once() : Times.Never(), "that is the first step of a start");
+    }
 
     [AvaloniaTheory]
     [InlineData(true)]

@@ -197,13 +197,25 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             }
 
             Logger.Warning("No Python environment in {Path}", repoDir);
-            return PackagesNotUpdated(hash, $"no Python environment (.venv or venv) was found in {repoDir}");
+            return PackagesNotUpdated(hash, $"no Python environment (.venv or venv) was found in {repoDir}") with
+            {
+                // Another update finds no new code and no environment, so it must not be offered.
+                IsUpToDate = true
+            };
         }
 
         // From here on the packages count as unfinished, also after a crash or a restart.
-        SetPackagesPending(venvDir, pending: true);
+        var requirementsPath = Path.Combine(repoDir, "requirements.txt");
+        var hasRequirements = File.Exists(requirementsPath);
+        SetPackagesPending(venvDir, pending: hasRequirements);
 
         var tool = await ResolvePackageToolAsync(repoDir, venvDir, ct);
+        if (tool is null && !hasRequirements)
+        {
+            progress?.Report("No requirements.txt found, the packages stay as they are.");
+            return new UpdateResult(true, hash, hasChanges ? "Update completed successfully" : "Already up to date");
+        }
+
         if (tool is null)
         {
             Logger.Warning("Neither uv nor pip for {Path}", venvDir);
@@ -213,18 +225,17 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         // Before the requirements: a package that has to be built needs the headers too.
         var headersProblem = await AddMissingPythonHeadersAsync(repoDir, venvDir, progress, ct);
 
-        var requirementsPath = Path.Combine(repoDir, "requirements.txt");
-        if (File.Exists(requirementsPath))
+        if (hasRequirements)
         {
             // 2a — uninstall what the requirements install would leave in the wrong version.
             // uv swaps a changed git commit by itself; pip keeps the old commit of diffusers while
             // the version number stays the same.
             progress?.Report("Removing leftovers of earlier updates...");
-            string[] outdated = tool.IsUv ? [LeftoverPackage] : [GitPackage, LeftoverPackage];
-            RemoveIncompletePackages(venvDir, outdated);
+            RemoveIncompletePackages(venvDir, repoDir);
             // Nothing starts without it, so it does not go when the download would bring back the same one.
-            if (!tool.IsUv && IsGitPackageTheOneAskedFor(repoDir, venvDir))
-                outdated = [LeftoverPackage];
+            string[] outdated = tool.IsUv || IsGitPackageTheOneAskedFor(repoDir, venvDir)
+                ? [LeftoverPackage]
+                : [GitPackage, LeftoverPackage];
             var uninstallResult = await RunPackageToolAsync(tool,
                 $"uninstall {string.Join(' ', outdated)}{(tool.IsUv ? "" : " -y")}",
                 repoDir, venvDir, progress, ct);
@@ -237,7 +248,7 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
                 $"install {(tool.IsUv ? "" : "--progress-bar off ")}-r \"{requirementsPath}\"",
                 repoDir, venvDir, progress, ct);
             if (!reqResult.Success)
-                return new UpdateResult(false, hash, $"requirements install failed: {reqResult.Output}");
+                return new UpdateResult(false, hash, $"requirements install failed: {reqResult.Output}{AsLine(headersProblem)}");
         }
         else
         {
@@ -249,7 +260,7 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         SetPackagesPending(venvDir, pending: false);
 
         // 2c — do the packages fit together?
-        RemoveIncompletePackages(venvDir, uninstalledAnyway: []);
+        RemoveIncompletePackages(venvDir, installedFrom: null);
         progress?.Report("Checking that the packages fit together...");
         var checkResult = await RunPackageToolAsync(tool, "check", repoDir, venvDir, progress, ct);
         if (!checkResult.Success)
@@ -425,12 +436,13 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
 
     /// <summary>
     /// Removes package infos without a RECORD. A file that was held during an update leaves one behind;
-    /// neither uv nor pip can uninstall it, and "check" reports the package as installed twice. Removed
-    /// only beside a complete info of the same package, or, together with the package's folder, when the
-    /// package is one of <paramref name="uninstalledAnyway"/>. What cannot be removed stays whole: the
-    /// next step then says what is wrong.
+    /// neither uv nor pip can uninstall it, uv takes it for installed when its version is the one asked
+    /// for, and "check" reports the package as installed twice. Removed only beside a complete info of the
+    /// same package, or, together with the package's folder, when the requirements in
+    /// <paramref name="installedFrom"/> are installed right after and bring the package back (or it is the
+    /// leftover, which nobody needs). What cannot be removed stays whole: the next step then says what is wrong.
     /// </summary>
-    private static void RemoveIncompletePackages(string venvDir, IReadOnlyCollection<string> uninstalledAnyway)
+    private static void RemoveIncompletePackages(string venvDir, string? installedFrom)
     {
         try
         {
@@ -438,13 +450,18 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             if (!sitePackages.Exists)
                 return;
 
+            HashSet<string> broughtBack = installedFrom is null
+                ? []
+                : [LeftoverPackage, GitPackage, .. ReadRequirementLines(installedFrom)
+                    .Select(line => NormalizeName(Regex.Match(line, @"^\s*[A-Za-z0-9][A-Za-z0-9._-]*").Value.Trim()))];
+
             foreach (var infos in sitePackages.GetDirectories("*" + DistInfo).GroupBy(PackageNameOf))
             {
                 var incomplete = infos.Where(info => !File.Exists(Path.Combine(info.FullName, "RECORD"))).ToList();
                 var hasComplete = infos.Except(incomplete)
                     .Any(info => File.Exists(Path.Combine(info.FullName, "METADATA")));
 
-                if (incomplete.Count == 0 || (!hasComplete && !uninstalledAnyway.Contains(infos.Key)))
+                if (incomplete.Count == 0 || (!hasComplete && !broughtBack.Contains(infos.Key)))
                     continue;
 
                 // With a complete info the folder belongs to that one.
@@ -464,7 +481,15 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
 
     /// <summary>The name in <c>Huggingface.Hub-0.36.2.dist-info</c>, as <c>huggingface_hub</c>: all spellings are one package.</summary>
     private static string PackageNameOf(DirectoryInfo info)
-        => Regex.Replace(Regex.Replace(info.Name[..^DistInfo.Length], "-[^-]*$", ""), "[-_.]+", "_").ToLowerInvariant();
+        => NormalizeName(Regex.Replace(info.Name[..^DistInfo.Length], "-[^-]*$", ""));
+
+    private static string NormalizeName(string package) => Regex.Replace(package, "[-_.]+", "_").ToLowerInvariant();
+
+    /// <summary>What the requirements ask for, without comments. The toolkit's requirements.txt names a file beside it.</summary>
+    private static IEnumerable<string> ReadRequirementLines(string repoDir)
+        => Directory.EnumerateFiles(repoDir, "requirements*.txt")
+            .SelectMany(File.ReadLines)
+            .Where(line => !line.TrimStart().StartsWith('#'));
 
     /// <summary>
     /// Moves the folder out of the packages first: that works as a whole or not at all, so a held file
@@ -527,8 +552,8 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
     }
 
     /// <summary>
-    /// Whether the installed diffusers is the commit that the requirements name. They may name it in a
-    /// file beside requirements.txt. False when that cannot be told, such as for a branch.
+    /// Whether the installed diffusers is the commit that the requirements name. False when that cannot
+    /// be told, such as for a branch.
     /// </summary>
     private static bool IsGitPackageTheOneAskedFor(string repoDir, string venvDir)
     {
@@ -541,10 +566,8 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             var source = JsonNode.Parse(File.ReadAllText(Path.Combine(info.FullName, "direct_url.json")));
             var commit = (string?)source?["vcs_info"]?["commit_id"];
             return !string.IsNullOrEmpty(commit)
-                && Directory.EnumerateFiles(repoDir, "requirements*.txt")
-                    .SelectMany(File.ReadLines)
-                    .Any(line => !line.TrimStart().StartsWith('#')
-                        && line.Contains(GitPackage, StringComparison.OrdinalIgnoreCase)
+                && ReadRequirementLines(repoDir)
+                    .Any(line => line.Contains(GitPackage, StringComparison.OrdinalIgnoreCase)
                         && line.Contains("@" + commit, StringComparison.OrdinalIgnoreCase));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)

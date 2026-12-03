@@ -27,6 +27,7 @@ public partial class UnifiedConsoleViewModel : ViewModelBase, IDisposable
     private IServiceProvider? _serviceProvider;
     private IDatasetEventAggregator? _eventAggregator;
     private Func<int, Task>? _updatePackageFunc;
+    private Func<int, Task<bool>>? _mayLaunchFunc;
     private readonly List<LogEntry> _allEntries = [];
     private readonly object _entriesLock = new();
     private IDisposable? _logSubscription;
@@ -626,6 +627,8 @@ public partial class UnifiedConsoleViewModel : ViewModelBase, IDisposable
     {
         try
         {
+            if (_mayLaunchFunc is not null && !await _mayLaunchFunc(tab.PackageId)) return;
+
             using var scope = _serviceProvider!.CreateScope();
             var unitOfWork = scope.ServiceProvider.GetRequiredService<DataAccess.UnitOfWork.IUnitOfWork>();
             var package = await unitOfWork.InstallerPackages.GetByIdAsync(tab.PackageId);
@@ -716,6 +719,16 @@ public partial class UnifiedConsoleViewModel : ViewModelBase, IDisposable
     public void SetUpdateDelegate(Func<int, Task> updateFunc)
     {
         _updatePackageFunc = updateFunc;
+    }
+
+    /// <summary>
+    /// Registers the question whether a package may be started now. Wired in App.axaml.cs to
+    /// <c>InstallerManagerViewModel.MayLaunchAsync</c>, which knows the folders that are being updated:
+    /// a tab only knows its own update, not one of another entry of the same folder.
+    /// </summary>
+    public void SetLaunchGuard(Func<int, Task<bool>> mayLaunchFunc)
+    {
+        _mayLaunchFunc = mayLaunchFunc;
     }
 
     /// <summary>

@@ -153,7 +153,9 @@ public sealed class InstallerUpdateGuardTests
         await card.LaunchCommand.ExecuteAsync(null);
         await card.DeleteFromDiskCommand.ExecuteAsync(null);
 
-        _dialogs.Verify(d => d.ShowMessageAsync("Cannot Launch", It.Is<string>(m => m.Contains("Toolkit 1"))), Times.Once());
+        (await vm.MayLaunchAsync(id)).Should().BeFalse("the console asks here before it starts one");
+
+        _dialogs.Verify(d => d.ShowMessageAsync("Cannot Launch", It.Is<string>(m => m.Contains("Toolkit 1"))), Times.Exactly(2));
         _dialogs.Verify(d => d.ShowMessageAsync("Cannot Delete", It.Is<string>(m => m.Contains("Toolkit 1"))), Times.Once());
         _dialogs.Verify(d => d.ShowConfirmAsync(It.IsAny<string>(), It.IsAny<string>()), Times.Never());
 
@@ -161,6 +163,22 @@ public sealed class InstallerUpdateGuardTests
         await first;
         await card.LaunchCommand.ExecuteAsync(null);
         _dialogs.Verify(d => d.ShowMessageAsync("No Executable", It.IsAny<string>()), Times.Once(), "the folder is free again");
+        (await vm.MayLaunchAsync(id)).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task A_path_that_is_edited_during_the_update_does_not_free_the_folder()
+    {
+        var vm = await LoadedVm(Row(1, Folder), Row(2, Folder));
+        var first = vm.UpdatePackageByIdAsync(1);
+
+        CardOf(vm, 1).InstallationPath = @"E:\Elsewhere";
+        await vm.UpdatePackageByIdAsync(2);
+
+        _started.Should().Equal([Folder], "that one is still being changed");
+        VerifyRefused(Times.Once());
+        _first.SetResult(new UpdateResult(true, null, "done"));
+        await first;
     }
 
     [Fact]
