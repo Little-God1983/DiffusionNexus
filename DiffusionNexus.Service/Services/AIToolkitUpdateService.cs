@@ -539,7 +539,28 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
                 + $"{package.Name}=={package.Version}",
                 repoDir, venvDir, progress, ct);
             if (!result.Success)
+            {
                 Logger.Warning("Could not repair {Package} {Version}: {Output}", package.Name, package.Version, result.Output);
+                MarkIncomplete(venvDir, package.Name);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Takes the RECORD out of the package's infos after a repair that failed. uv copies the info first,
+    /// and can then stop at a file that is held. The RECORD would hide from this update and all later
+    /// ones that code is missing.
+    /// </summary>
+    private static void MarkIncomplete(string venvDir, string package)
+    {
+        try
+        {
+            foreach (var info in FindPackageInfos(venvDir).Where(infos => infos.Key == package).SelectMany(infos => infos))
+                File.Delete(Path.Combine(info.FullName, "RECORD"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logger.Warning(ex, "Could not mark {Package} in {Dir} as incomplete", package, venvDir);
         }
     }
 
@@ -554,14 +575,7 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         var packages = new List<IncompletePackage>();
         try
         {
-            var sitePackages = new DirectoryInfo(Path.Combine(venvDir, "Lib", "site-packages"));
-            if (!sitePackages.Exists)
-                return packages;
-
-            foreach (var infos in sitePackages.GetDirectories("*" + DistInfo)
-                .Where(info => DistInfoName.IsMatch(info.Name))
-                .GroupBy(info => NormalizeName(DistInfoName.Match(info.Name).Groups["name"].Value))
-                .OrderBy(infos => infos.Key, StringComparer.Ordinal))
+            foreach (var infos in FindPackageInfos(venvDir).OrderBy(infos => infos.Key, StringComparer.Ordinal))
             {
                 // The newest first: the older ones are from updates before.
                 var incomplete = infos.Where(info => !File.Exists(Path.Combine(info.FullName, "RECORD")))
@@ -580,6 +594,15 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         }
 
         return packages;
+    }
+
+    /// <summary>The infos of all packages, by the package's normalized name.</summary>
+    private static IEnumerable<IGrouping<string, DirectoryInfo>> FindPackageInfos(string venvDir)
+    {
+        var sitePackages = new DirectoryInfo(Path.Combine(venvDir, "Lib", "site-packages"));
+        return (sitePackages.Exists ? sitePackages.GetDirectories("*" + DistInfo) : [])
+            .Where(info => DistInfoName.IsMatch(info.Name))
+            .GroupBy(info => NormalizeName(DistInfoName.Match(info.Name).Groups["name"].Value));
     }
 
     /// <summary>
@@ -602,7 +625,7 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         /// so it is only ever repaired from here, also when the requirements name the package.
         /// </summary>
         public string? PyTorchIndex => PyTorchBuild.Match(Version) is { Success: true } build
-            ? "https://download.pytorch.org/whl/" + build.Groups[1].Value
+            ? "https://download.pytorch.org/whl/" + (Version.Contains(".dev") ? "nightly/" : "") + build.Groups[1].Value
             : null;
 
         /// <summary>With a direct_url.json it came from git or a file: PyPI may have another one of that version.</summary>

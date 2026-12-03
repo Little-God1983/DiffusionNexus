@@ -359,6 +359,7 @@ public class AIToolkitUpdateServiceTests : IDisposable
         InstallDistInfo("some_other-1.0", withRecord: false);
         // The requirements name this one, but PyPI has it without CUDA.
         InstallDistInfo("torch-2.8.0+cu128", withRecord: false);
+        InstallDistInfo("torchvision-0.24.0.dev20250801+cu129", withRecord: false);
         InstallDistInfo("~qdm-4.60.0", withRecord: false);   // pip's own leftover, it ignores that too
         var runner = new RecordingProcessRunner(responder: Repairing(HeadChangesResponder()));
 
@@ -368,11 +369,13 @@ public class AIToolkitUpdateServiceTests : IDisposable
         var install = withUv ? "pip install --no-deps --reinstall-package {0} " : "-u -m pip install --progress-bar off --no-deps --ignore-installed ";
         RepairsIn(runner).Should().Equal(
             string.Format(install, "some_other") + "some_other==1.0",
-            string.Format(install, "torch") + "--index-url https://download.pytorch.org/whl/cu128 torch==2.8.0+cu128");
+            string.Format(install, "torch") + "--index-url https://download.pytorch.org/whl/cu128 torch==2.8.0+cu128",
+            string.Format(install, "torchvision")
+                + "--index-url https://download.pytorch.org/whl/nightly/cu129 torchvision==0.24.0.dev20250801+cu129");
         runner.IndexOf(i => i.Arguments.EndsWith("torch==2.8.0+cu128")).Should().BeLessThan(
             runner.IndexOf(i => i.Arguments.Contains("-r ")), "uv stops at an info without METADATA");
         Directory.GetDirectories(Path.Combine(_root, "venv", "Lib", "site-packages")).Select(Path.GetFileName)
-            .Should().BeEquivalentTo(["some_other-1.0.dist-info", "torch-2.8.0+cu128.dist-info", "~qdm-4.60.0.dist-info"]);
+            .Should().BeEquivalentTo(["some_other-1.0.dist-info", "torch-2.8.0+cu128.dist-info", "torchvision-0.24.0.dev20250801+cu129.dist-info", "~qdm-4.60.0.dist-info"]);
     }
 
     [Fact]
@@ -383,9 +386,13 @@ public class AIToolkitUpdateServiceTests : IDisposable
         InstallDistInfo("other-1.0", withRecord: false);
         var repairing = Repairing(HeadChangesResponder());
         var runner = new RecordingProcessRunner(responder: (exe, args, dir) =>
-            args.EndsWith("torch==2.8.0+cu128") ? new ProcessResult(1, string.Empty, "no internet")
-            : args.EndsWith("pip check") ? new ProcessResult(1, "a requires b", string.Empty)
-            : repairing(exe, args, dir));
+        {
+            // uv copies the info with its RECORD first, and can then stop at a file that is held.
+            var answer = repairing(exe, args, dir);
+            return args.EndsWith("torch==2.8.0+cu128") ? new ProcessResult(1, string.Empty, "failed to copy file")
+                : args.EndsWith("pip check") ? new ProcessResult(1, "a requires b", string.Empty)
+                : answer;
+        });
 
         var result = await new AIToolkitUpdateService(runner).UpdateAsync(_root);
 
