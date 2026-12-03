@@ -729,6 +729,10 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
 
             env["VIRTUAL_ENV"] = venvDir;
 
+            // uv goes by UV_PYTHON and UV_SYSTEM_PYTHON before it looks at VIRTUAL_ENV. One of them
+            // set on the PC would have it change the packages of that Python instead.
+            env["UV_PYTHON"] = VenvPython(venvDir);
+
             var existingPath = Environment.GetEnvironmentVariable("PATH");
             env["PATH"] = string.IsNullOrEmpty(existingPath)
                 ? binDir
@@ -742,7 +746,10 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
     {
         "PYTHONPATH", "PYTHONHOME", "PYTHON", "PYTHONSTARTUP", "PYTHONUSERBASE",
         "PIP_CONFIG_FILE", "PIP_REQUIRE_VIRTUALENV", "VIRTUAL_ENV",
-        "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "PYENV_ROOT", "PYENV_VERSION"
+        "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "PYENV_ROOT", "PYENV_VERSION",
+        // These send the packages to another Python or folder.
+        "PIP_PYTHON", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_USER",
+        "UV_PYTHON", "UV_SYSTEM_PYTHON", "UV_TARGET", "UV_PREFIX"
     };
 
     private sealed record PackageTool(string Exe, bool IsUv);

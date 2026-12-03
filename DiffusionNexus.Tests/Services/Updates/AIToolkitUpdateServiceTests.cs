@@ -510,6 +510,32 @@ public class AIToolkitUpdateServiceTests : IDisposable
         pip.Environment["PATH"].Should().StartWith(Path.Combine(venvDir, "Scripts"));
     }
 
+    // With UV_SYSTEM_PYTHON=1 on the PC, uv changed the packages of the PC's own Python although
+    // VIRTUAL_ENV named the toolkit's environment. PIP_PYTHON does the same to pip.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WhenThePcSendsPackagesToAnotherPythonThenTheUpdateStaysInTheEnvironment(bool withUv)
+    {
+        CreateToolkit(withUv);
+        var runner = new RecordingProcessRunner(responder: HeadChangesResponder());
+
+        await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        var packageCalls = runner.Invocations.Where(i => i.Arguments.Contains("pip ")).ToList();
+        packageCalls.Should().HaveCountGreaterThanOrEqualTo(3, "uninstall, install and check");
+        foreach (var call in packageCalls)
+        {
+            call.Environment!["UV_PYTHON"].Should().Be(Path.Combine(_root, "venv", "Scripts", "python.exe"));
+            foreach (var key in new[]
+                     {
+                         "UV_SYSTEM_PYTHON", "UV_TARGET", "UV_PREFIX",
+                         "PIP_PYTHON", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_USER"
+                     })
+                call.Environment.Should().ContainKey(key).WhoseValue.Should().BeNull("null removes it");
+        }
+    }
+
     /// <summary>A git clone with a requirements.txt and a venv, with or without uv in it.</summary>
     private void CreateToolkit(bool withUv, string venv = "venv")
     {
