@@ -422,6 +422,13 @@ public partial class InstallerManagerViewModel : ViewModelBase
 
     private async Task OnLaunchRequestedAsync(InstallerPackageCardViewModel card)
     {
+        // It would start from half an environment and hold files the update has to replace.
+        if (_runningUpdates.FirstOrDefault(u => u.Concerns(card)) is { } running)
+        {
+            await ShowWaitForUpdateAsync("Cannot Launch", running);
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(card.ExecutablePath))
         {
             await _dialogService.ShowMessageAsync("No Executable", "No executable path configured for this installation.");
@@ -499,6 +506,13 @@ public partial class InstallerManagerViewModel : ViewModelBase
         if (_processManager.IsRunning(card.Id))
         {
             await _dialogService.ShowMessageAsync("Cannot Remove", "Please stop the running process before removing.");
+            return;
+        }
+
+        // Only its own update: that one saves the new version to the row at its end.
+        if (_runningUpdates.FirstOrDefault(u => u.Card.Id == card.Id) is { } running)
+        {
+            await ShowWaitForUpdateAsync("Cannot Remove", running);
             return;
         }
 
@@ -655,6 +669,12 @@ public partial class InstallerManagerViewModel : ViewModelBase
         if (_processManager.IsRunning(card.Id))
         {
             await _dialogService.ShowMessageAsync("Cannot Delete", "Please stop the running process before deleting.");
+            return;
+        }
+
+        if (_runningUpdates.FirstOrDefault(u => u.Concerns(card)) is { } running)
+        {
+            await ShowWaitForUpdateAsync("Cannot Delete", running);
             return;
         }
 
@@ -1915,6 +1935,10 @@ public partial class InstallerManagerViewModel : ViewModelBase
         }
     }
 
+    private Task ShowWaitForUpdateAsync(string title, RunningUpdate running) =>
+        _dialogService.ShowMessageAsync(title,
+            $"{running.Card.Name} is being updated. Try again when that is done. Follow it in the Unified Console.");
+
     // The updates that were asked for and are not over yet. UI thread only.
     private readonly List<RunningUpdate> _runningUpdates = [];
 
@@ -1967,16 +1991,22 @@ public partial class InstallerManagerViewModel : ViewModelBase
             return;
         }
 
-        // Auto-stop the running instance before updating
-        if (update.Card.IsRunning)
+        // Auto-stop the running instance before updating, also one that was started from another entry
+        // of the same installation: it holds the same files.
+        var runningCards = InstallerCards
+            .Where(c => c.Id != update.Card.Id && c.Type == update.Card.Type && !c.IsEngine && update.Concerns(c))
+            .Prepend(update.Card)
+            .Where(c => c.IsRunning)
+            .ToList();
+        foreach (var card in runningCards)
         {
-            _unifiedLogger.Info(LogCategory.Installation, update.Card.Name,
-                "Stopping running instance before update...");
-            await _processManager.StopAsync(update.Card.Id);
-
-            // Brief wait to let the process exit cleanly
-            await Task.Delay(1000);
+            _unifiedLogger.Info(LogCategory.Installation, card.Name, "Stopping running instance before update...");
+            await _processManager.StopAsync(card.Id);
         }
+
+        // Brief wait to let the process exit cleanly
+        if (runningCards.Count > 0)
+            await Task.Delay(1000);
 
         // Open the unified console panel so the user can follow progress
         UnifiedConsolePanelRequested?.Invoke(this, EventArgs.Empty);
@@ -2013,22 +2043,7 @@ public partial class InstallerManagerViewModel : ViewModelBase
             if (result.IsUpToDate)
                 update.Card.IsUpdateAvailable = false;
 
-            // Persist the new version, also when the update failed after the code had moved (#689).
-            if (result.NewHash is not null)
-            {
-                var entity = await _unitOfWork.InstallerPackages.GetByIdAsync(update.Card.Id);
-                if (entity is not null)
-                {
-                    entity.Version = result.NewHash;
-                    if (result.IsUpToDate)
-                        entity.IsUpdateAvailable = false;
-                    await _unitOfWork.SaveChangesAsync();
-
-                    // Update the card's version display
-                    var branch = string.IsNullOrWhiteSpace(entity.Branch) ? null : entity.Branch;
-                    update.Card.VersionDisplay = branch is not null ? $"{branch}@{result.NewHash}" : result.NewHash;
-                }
-            }
+            await SaveUpdatedVersionAsync(update, result);
 
             if (result.Success)
             {
@@ -2076,6 +2091,36 @@ public partial class InstallerManagerViewModel : ViewModelBase
             // even if an earlier notification was missed.
             InstallerUpdateStateChanged?.Invoke(this, new InstallerUpdateStateEventArgs(
                 update.Card.Id, IsUpdating: false, IsUpdateAvailable: update.Card.IsUpdateAvailable, UpdateSummary: null));
+        }
+    }
+
+    /// <summary>
+    /// Persists the new version, also when the update failed after the code had moved (#689). When that
+    /// fails it is only logged: the user has to see how the update itself ended.
+    /// </summary>
+    private async Task SaveUpdatedVersionAsync(RunningUpdate update, UpdateResult result)
+    {
+        if (result.NewHash is null) return;
+
+        try
+        {
+            var entity = await _unitOfWork.InstallerPackages.GetByIdAsync(update.Card.Id);
+            if (entity is null) return;
+
+            // Update the card's version display
+            var branch = string.IsNullOrWhiteSpace(entity.Branch) ? null : entity.Branch;
+            update.Card.VersionDisplay = branch is not null ? $"{branch}@{result.NewHash}" : result.NewHash;
+
+            entity.Version = result.NewHash;
+            if (result.IsUpToDate)
+                entity.IsUpdateAvailable = false;
+            await _unitOfWork.SaveChangesAsync();
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Error(ex, "Failed to save the new version of {Name}", update.Card.Name);
+            _unifiedLogger.Warn(LogCategory.Installation, update.Card.Name,
+                $"The new version {result.NewHash} could not be saved: {ex.Message}");
         }
     }
 

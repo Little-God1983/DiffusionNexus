@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using DiffusionNexus.Domain.Enums;
 using DiffusionNexus.Domain.Services;
@@ -26,6 +27,9 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
     /// the newer transformers do no harm, and a package the user added may need them.
     /// </summary>
     private const string LeftoverPackage = "kernels";
+
+    /// <summary>The requirements ask for a git commit of it, not for a version.</summary>
+    private const string GitPackage = "diffusers";
 
     /// <summary>Lies in the environment from before its packages are touched until the requirements are installed.</summary>
     internal const string PackagesPendingMarker = "diffusion-nexus-packages-pending.txt";
@@ -144,13 +148,23 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
     }
 
     /// <inheritdoc />
-    public async Task<UpdateResult> UpdateAsync(
+    public Task<UpdateResult> UpdateAsync(
         string installationPath,
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(installationPath);
 
+        // The window calls this: copying headers and deleting package folders must not hold it. The token
+        // is not given to Task.Run, because a cancelled update is a failed result and no exception.
+        return Task.Run(() => UpdateCoreAsync(installationPath, progress, ct), CancellationToken.None);
+    }
+
+    private async Task<UpdateResult> UpdateCoreAsync(
+        string installationPath,
+        IProgress<string>? progress,
+        CancellationToken ct)
+    {
         var repoDir = ResolveRepoDir(installationPath);
         if (repoDir is null)
             return new UpdateResult(false, null, "No git repository found");
@@ -206,8 +220,11 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             // uv swaps a changed git commit by itself; pip keeps the old commit of diffusers while
             // the version number stays the same.
             progress?.Report("Removing leftovers of earlier updates...");
-            string[] outdated = tool.IsUv ? [LeftoverPackage] : ["diffusers", LeftoverPackage];
+            string[] outdated = tool.IsUv ? [LeftoverPackage] : [GitPackage, LeftoverPackage];
             RemoveIncompletePackages(venvDir, outdated);
+            // Nothing starts without it, so it does not go when the download would bring back the same one.
+            if (!tool.IsUv && IsGitPackageTheOneAskedFor(repoDir, venvDir))
+                outdated = [LeftoverPackage];
             var uninstallResult = await RunPackageToolAsync(tool,
                 $"uninstall {string.Join(' ', outdated)}{(tool.IsUv ? "" : " -y")}",
                 repoDir, venvDir, progress, ct);
@@ -240,7 +257,7 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             Logger.Warning("AI-Toolkit packages in {Dir} do not fit together: {Output}", venvDir, checkResult.AllOutput);
             return new UpdateResult(false, hash,
                 "The AI-Toolkit code is up to date, but its Python packages do not fit together, so training may not start:"
-                + Environment.NewLine + DescribeMisfits(checkResult.AllOutput))
+                + Environment.NewLine + DescribeMisfits(checkResult.AllOutput) + AsLine(headersProblem))
             {
                 IsUpToDate = !PackagesNeedUpdate(repoDir)
             };
@@ -249,9 +266,10 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         progress?.Report($"Update complete. Version: {hash ?? "unknown"}");
 
         return new UpdateResult(true, hash,
-            (hasChanges ? "Update completed successfully" : "Already up to date, packages in order")
-            + (headersProblem is null ? "" : Environment.NewLine + headersProblem));
+            (hasChanges ? "Update completed successfully" : "Already up to date, packages in order") + AsLine(headersProblem));
     }
+
+    private static string AsLine(string? problem) => problem is null ? "" : Environment.NewLine + problem;
 
     /// <summary>
     /// An environment that the installer made from its embedded Python looks for Python.h in its own
@@ -330,6 +348,8 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Where(line => line.Contains(" requires ", StringComparison.Ordinal)
                 || line.Contains(" has requirement ", StringComparison.Ordinal)
+                || line.Contains(" is not supported on this platform", StringComparison.Ordinal)
+                || line.Contains(" was built for a different platform", StringComparison.Ordinal)
                 // uv: one package installed twice, then a line "- <path>" for each
                 || line.Contains(" has multiple installed distributions", StringComparison.Ordinal)
                 || line.StartsWith("- ", StringComparison.Ordinal))
@@ -484,12 +504,8 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
     {
         try
         {
-            var sitePackages = new DirectoryInfo(Path.Combine(venvDir, "Lib", "site-packages"));
-            if (!sitePackages.Exists)
-                return false;
-
-            var leftover = sitePackages.EnumerateDirectories($"{LeftoverPackage}-*.dist-info").FirstOrDefault();
-            var transformers = sitePackages.EnumerateDirectories("transformers-*.dist-info").FirstOrDefault();
+            var leftover = FindPackageInfo(venvDir, LeftoverPackage);
+            var transformers = FindPackageInfo(venvDir, "transformers");
             if (leftover is null || transformers is null)
                 return false;
 
@@ -508,6 +524,46 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             Logger.Debug(ex, "Could not read the packages of {Dir}", venvDir);
             return false;
         }
+    }
+
+    /// <summary>
+    /// Whether the installed diffusers is the commit that the requirements name. They may name it in a
+    /// file beside requirements.txt. False when that cannot be told, such as for a branch.
+    /// </summary>
+    private static bool IsGitPackageTheOneAskedFor(string repoDir, string venvDir)
+    {
+        try
+        {
+            if (FindPackageInfo(venvDir, GitPackage) is not { } info)
+                return false;
+
+            // uv and pip write down there what a package was installed from.
+            var source = JsonNode.Parse(File.ReadAllText(Path.Combine(info.FullName, "direct_url.json")));
+            var commit = (string?)source?["vcs_info"]?["commit_id"];
+            return !string.IsNullOrEmpty(commit)
+                && Directory.EnumerateFiles(repoDir, "requirements*.txt")
+                    .SelectMany(File.ReadLines)
+                    .Any(line => !line.TrimStart().StartsWith('#')
+                        && line.Contains(GitPackage, StringComparison.OrdinalIgnoreCase)
+                        && line.Contains("@" + commit, StringComparison.OrdinalIgnoreCase));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            Logger.Debug(ex, "Could not tell which {Package} is in {Dir}", GitPackage, venvDir);
+            return false;
+        }
+    }
+
+    /// <summary>The info of an installed package. A complete one counts before one that a held file left half deleted.</summary>
+    private static DirectoryInfo? FindPackageInfo(string venvDir, string package)
+    {
+        var sitePackages = new DirectoryInfo(Path.Combine(venvDir, "Lib", "site-packages"));
+        return !sitePackages.Exists
+            ? null
+            : sitePackages.EnumerateDirectories($"{package}-*{DistInfo}")
+                .OrderByDescending(info => File.Exists(Path.Combine(info.FullName, "RECORD"))
+                    && File.Exists(Path.Combine(info.FullName, "METADATA")))
+                .FirstOrDefault();
     }
 
     /// <summary>The upper bound in a line such as <c>Requires-Dist: kernels&lt;0.13,&gt;=0.12.0; extra == "kernels"</c>.</summary>
@@ -732,6 +788,10 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             // uv goes by UV_PYTHON and UV_SYSTEM_PYTHON before it looks at VIRTUAL_ENV. One of them
             // set on the PC would have it change the packages of that Python instead.
             env["UV_PYTHON"] = VenvPython(venvDir);
+
+            // Not only removed: "user = true" in the pip.ini of the PC would count then, and pip refuses
+            // to install anything into an environment with it.
+            env["PIP_USER"] = "0";
 
             var existingPath = Environment.GetEnvironmentVariable("PATH");
             env["PATH"] = string.IsNullOrEmpty(existingPath)

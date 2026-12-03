@@ -106,6 +106,63 @@ public class AIToolkitUpdateServiceTests : IDisposable
             .Should().ContainSingle().Which.Arguments.Should().Be(expected);
     }
 
+    // With pip the old diffusers goes before the new one is there, so a download that fails leaves a
+    // toolkit that does not start. Most pulls do not change the commit: then nothing has to go.
+    [Theory]
+    [InlineData("git+https://github.com/huggingface/diffusers.git@c943837", "c943837", "kernels")]
+    [InlineData("git+https://github.com/huggingface/diffusers.git@c943837", "8600b4c", "diffusers kernels")]
+    [InlineData("#git+https://github.com/huggingface/diffusers.git@c943837", "c943837", "diffusers kernels")]
+    [InlineData("git+https://github.com/huggingface/diffusers.git", "c943837", "diffusers kernels")]
+    [InlineData("diffusers==0.36.0", null, "diffusers kernels")]
+    public async Task WhenTheInstalledDiffusersIsTheCommitAskedForThenPipKeepsIt(
+        string requirement, string? installedCommit, string uninstalled)
+    {
+        CreateToolkit(withUv: false);
+        // As in the toolkit: requirements.txt only names the file with the packages.
+        File.WriteAllText(Path.Combine(_root, "requirements.txt"), "-r requirements_base.txt\nscipy==1.12.0");
+        File.WriteAllText(Path.Combine(_root, "requirements_base.txt"), $"safetensors\n{requirement}\n");
+        var info = InstallDistInfo("diffusers-0.36.0", withRecord: true);
+        if (installedCommit is not null)
+            File.WriteAllText(Path.Combine(info, "direct_url.json"),
+                $$$"""{"url":"https://github.com/huggingface/diffusers","vcs_info":{"vcs":"git","commit_id":"{{{installedCommit}}}"}}""");
+        var runner = new RecordingProcessRunner(responder: HeadChangesResponder());
+
+        await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        runner.Invocations.Single(i => i.Arguments.Contains("pip uninstall"))
+            .Arguments.Should().Be($"-u -m pip uninstall {uninstalled} -y");
+    }
+
+    [Fact]
+    public async Task WhenAnUpdateRunsThenItsFileWorkIsNotDoneOnTheCallersThread()
+    {
+        // The caller is the window: copying the headers or deleting a package folder must not hold it.
+        CreateToolkit(withUv: true);
+        var head = HeadChangesResponder();
+        var onCaller = new List<bool>();
+        var window = new SynchronizationContext();
+        var runner = new RecordingProcessRunner(responder: (exe, args, dir) =>
+        {
+            onCaller.Add(ReferenceEquals(SynchronizationContext.Current, window));
+            return head(exe, args, dir);
+        });
+
+        var before = SynchronizationContext.Current;
+        Task<UpdateResult> update;
+        SynchronizationContext.SetSynchronizationContext(window);
+        try
+        {
+            update = new AIToolkitUpdateService(runner).UpdateAsync(_root);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(before);
+        }
+
+        (await update).Success.Should().BeTrue();
+        onCaller.Should().NotBeEmpty().And.NotContain(true);
+    }
+
     [Fact]
     public async Task WhenTheLeftoverCannotBeRemovedThenTheUpdateIsNotASuccess()
     {
@@ -294,6 +351,30 @@ public class AIToolkitUpdateServiceTests : IDisposable
         check.IsUpdateAvailable.Should().Be(expected);
     }
 
+    [Theory]
+    [InlineData("transformers-4.57.3", null)]   // its METADATA is gone already
+    [InlineData("transformers-4.57.3", "Requires-Dist: kernels<=0.20; extra == \"kernels\"\n")]
+    [InlineData("kernels-0.12.0", "Name: kernels\n")]
+    public async Task WhenAHalfDeletedInfoLiesBesideTheRealOneThenTheRealOneCounts(string halfDeleted, string? metadata)
+    {
+        CreateToolkit(withUv: true);
+        InstallTransformersAndKernels("<0.13,>=0.12.0", "0.19.1");
+        foreach (var real in Directory.GetDirectories(Path.Combine(_root, "venv", "Lib", "site-packages")))
+        {
+            File.AppendAllText(Path.Combine(real, "METADATA"), string.Empty);
+            File.WriteAllText(Path.Combine(real, "RECORD"), string.Empty);
+        }
+
+        var old = InstallDistInfo(halfDeleted, withRecord: false);
+        if (metadata is null)
+            File.Delete(Path.Combine(old, "METADATA"));
+        else
+            File.WriteAllText(Path.Combine(old, "METADATA"), metadata);
+
+        (await new AIToolkitUpdateService(new RecordingProcessRunner(responder: NoChangesResponder()))
+            .CheckForUpdatesAsync(_root)).IsUpdateAvailable.Should().BeTrue();
+    }
+
     [Fact]
     public async Task WhenAForkHasNoRequirementsFileThenItsKernelsAreNotReported()
     {
@@ -430,6 +511,11 @@ public class AIToolkitUpdateServiceTests : IDisposable
     [InlineData(true, "", "Checked 170 packages in 15ms\nFound 1 incompatibility\n"
         + "The package `tqdm` has multiple installed distributions:\n  - C:/a/tqdm-4.60.0.dist-info\n  - C:/a/tqdm-4.70.1.dist-info\n",
         "The package `tqdm` has multiple installed distributions:\n- C:/a/tqdm-4.60.0.dist-info\n- C:/a/tqdm-4.70.1.dist-info")]
+    [InlineData(false, "foo 1.0 is not supported on this platform\ntimm 1.0.22 requires torch, which is not installed.\n", "",
+        "foo 1.0 is not supported on this platform\ntimm 1.0.22 requires torch, which is not installed.")]
+    [InlineData(true, "", "Checked 170 packages in 15ms\nFound 2 incompatibilities\nThe package `foo` was built for a different platform\n"
+        + "The package `timm` requires `torch`, but it's not installed\n",
+        "The package `foo` was built for a different platform\nThe package `timm` requires `torch`, but it's not installed")]
     public async Task WhenThePackagesDoNotFitTogetherThenTheResultSaysSoAndIsNotASuccess(
         bool withUv, string checkOutput, string checkError, string expectedReason)
     {
@@ -530,9 +616,10 @@ public class AIToolkitUpdateServiceTests : IDisposable
             foreach (var key in new[]
                      {
                          "UV_SYSTEM_PYTHON", "UV_TARGET", "UV_PREFIX",
-                         "PIP_PYTHON", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_USER"
+                         "PIP_PYTHON", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT"
                      })
                 call.Environment.Should().ContainKey(key).WhoseValue.Should().BeNull("null removes it");
+            call.Environment["PIP_USER"].Should().Be("0", "with 'user = true' in the pip.ini of the PC, pip installs nothing into an environment");
         }
     }
 
@@ -626,6 +713,21 @@ public class AIToolkitUpdateServiceTests : IDisposable
         result.Success.Should().BeTrue();
         result.Message.Should().StartWith("Update completed successfully").And.Contain("Python headers");
         File.Exists(Path.Combine(include, "Python.h")).Should().BeFalse("the next update has to try again");
+    }
+
+    [Fact]
+    public async Task WhenTheHeadersCannotBeCopiedAndAPackageDoesNotFitThenTheResultNamesBoth()
+    {
+        CreateToolkit(withUv: true);
+        var answer = AnsweringInclude(Path.Combine(_root, "venv", "Scripts", "Include"));
+        var headers = CreateBasePython(withHeaders: true);
+        using var held = File.Open(Path.Combine(headers, "abstract.h"), FileMode.Open, FileAccess.Read, FileShare.None);
+
+        var result = await new AIToolkitUpdateService(new RecordingProcessRunner(responder: (exe, args, dir) =>
+            args.EndsWith("pip check") ? new ProcessResult(1, string.Empty, "a requires b") : answer(exe, args, dir))).UpdateAsync(_root);
+
+        result.Success.Should().BeFalse();
+        result.Message.Should().Contain("a requires b").And.Contain("Python headers");
     }
 
     [Fact]

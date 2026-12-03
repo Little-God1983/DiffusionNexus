@@ -61,6 +61,8 @@ public partial class InstallerPackageCardViewModel : ViewModelBase
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowUpdateButton))]
+    [NotifyPropertyChangedFor(nameof(ShowLaunchButton))]
+    [NotifyPropertyChangedFor(nameof(ShowActionsPanel))]
     private bool _isUpdating;
 
     /// <summary>
@@ -276,10 +278,10 @@ public partial class InstallerPackageCardViewModel : ViewModelBase
     }
 
     /// <summary>
-    /// True when not running, not missing, AND this is not a non-launchable
+    /// True when not running, not updating, not missing, AND this is not a non-launchable
     /// pseudo-installer (e.g. Diffusion Nexus Core or the Engine) — show the Launch button.
     /// </summary>
-    public bool ShowLaunchButton => !IsRunning && !IsMissing && !IsCore && !IsEngine;
+    public bool ShowLaunchButton => !IsRunning && !IsUpdating && !IsMissing && !IsCore && !IsEngine;
 
     /// <summary>
     /// True when running — show Stop/Restart/Console buttons.

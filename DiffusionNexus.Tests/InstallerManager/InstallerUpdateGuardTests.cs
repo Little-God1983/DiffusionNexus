@@ -1,6 +1,7 @@
 using DiffusionNexus.Domain.Entities;
 using DiffusionNexus.Domain.Enums;
 using DiffusionNexus.Domain.Services;
+using DiffusionNexus.Domain.Services.UnifiedLogging;
 using DiffusionNexus.UI.Services;
 using DiffusionNexus.UI.ViewModels;
 using FluentAssertions;
@@ -41,9 +42,14 @@ public sealed class InstallerUpdateGuardTests
         IsUpdateAvailable = true
     };
 
+    private readonly Mock<IUnifiedLogger> _log = new();
+    private bool _savingFails;
+
     private async Task<InstallerManagerViewModel> LoadedVm(params InstallerPackage[] rows)
     {
-        var vm = EngineTestHarness.CreateInstallerManagerViewModel(rows, dialogMock: _dialogs, updateServices: [_updates.Object]);
+        var vm = EngineTestHarness.CreateInstallerManagerViewModel(
+            rows, dialogMock: _dialogs, updateServices: [_updates.Object], loggerMock: _log,
+            onSave: () => { if (_savingFails) throw new InvalidOperationException("database is locked"); });
         await vm.LoadInstallationsCommand.ExecuteAsync(null);
         return vm;
     }
@@ -133,6 +139,89 @@ public sealed class InstallerUpdateGuardTests
         rebuilt.IsUpdating.Should().BeFalse();
         rebuilt.UpdateStatusMessage.Should().BeNull();
         rebuilt.IsUpdateAvailable.Should().Be(!upToDate);
+    }
+
+    [Theory]
+    [InlineData(1, Folder)]
+    [InlineData(2, Folder + @"\AI-Toolkit")]
+    public async Task Nothing_is_started_in_or_deleted_from_a_folder_that_is_updated(int id, string path)
+    {
+        var vm = await LoadedVm(id == 1 ? [Row(1, Folder)] : [Row(1, Folder), Row(id, path)]);
+        var first = vm.UpdatePackageByIdAsync(1);
+        var card = CardOf(vm, id);
+
+        await card.LaunchCommand.ExecuteAsync(null);
+        await card.DeleteFromDiskCommand.ExecuteAsync(null);
+
+        _dialogs.Verify(d => d.ShowMessageAsync("Cannot Launch", It.Is<string>(m => m.Contains("Toolkit 1"))), Times.Once());
+        _dialogs.Verify(d => d.ShowMessageAsync("Cannot Delete", It.Is<string>(m => m.Contains("Toolkit 1"))), Times.Once());
+        _dialogs.Verify(d => d.ShowConfirmAsync(It.IsAny<string>(), It.IsAny<string>()), Times.Never());
+
+        _first.SetResult(new UpdateResult(true, null, "done"));
+        await first;
+        await card.LaunchCommand.ExecuteAsync(null);
+        _dialogs.Verify(d => d.ShowMessageAsync("No Executable", It.IsAny<string>()), Times.Once(), "the folder is free again");
+    }
+
+    [Fact]
+    public async Task A_package_is_not_removed_from_the_list_while_it_is_updated()
+    {
+        var vm = await LoadedVm(Row(1, Folder));
+        var first = vm.UpdatePackageByIdAsync(1);
+
+        await CardOf(vm, 1).RemoveCommand.ExecuteAsync(null);
+
+        _dialogs.Verify(d => d.ShowMessageAsync("Cannot Remove", It.Is<string>(m => m.Contains("Toolkit 1"))), Times.Once());
+        _dialogs.Verify(d => d.ShowRemoveInstallationDialogAsync(It.IsAny<RemoveInstallationPrompt>()), Times.Never());
+        _first.SetResult(new UpdateResult(true, null, "done"));
+        await first;
+    }
+
+    [Fact]
+    public void The_card_offers_no_launch_while_it_is_updated()
+    {
+        var card = new InstallerPackageCardViewModel(Row(1, Folder));
+        var changed = new List<string?>();
+        card.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        card.ShowLaunchButton.Should().BeTrue();
+
+        card.IsUpdating = true;
+
+        card.ShowLaunchButton.Should().BeFalse();
+        card.ShowActionsPanel.Should().BeFalse("an empty panel would only take space");
+        changed.Should().Contain([nameof(card.ShowLaunchButton), nameof(card.ShowActionsPanel)]);
+    }
+
+    [Theory]
+    [InlineData(Folder + @"\AI-Toolkit", true)]
+    [InlineData(Folder + "-2", false)]
+    public async Task A_toolkit_that_runs_from_another_entry_of_the_folder_is_stopped_first(string otherPath, bool stopped)
+    {
+        var vm = await LoadedVm(Row(1, Folder), Row(2, otherPath));
+        CardOf(vm, 2).IsRunning = true;
+        _first.SetResult(new UpdateResult(true, null, "done"));
+
+        await vm.UpdatePackageByIdAsync(1);
+
+        _log.Verify(l => l.Info(LogCategory.Installation, "Toolkit 2", It.Is<string>(m => m.Contains("Stopping")), It.IsAny<string?>()),
+            stopped ? Times.Once() : Times.Never());
+        _started.Should().ContainSingle();
+    }
+
+    [Theory]
+    [InlineData(true, "Update Complete")]
+    [InlineData(false, "Update Failed")]
+    public async Task The_result_is_shown_also_when_the_new_version_cannot_be_saved(bool success, string title)
+    {
+        var vm = await LoadedVm(Row(1, Folder));
+        _savingFails = true;
+        _first.SetResult(new UpdateResult(success, "bbbbbbb", "what happened"));
+
+        await vm.UpdatePackageByIdAsync(1);
+
+        _dialogs.Verify(d => d.ShowMessageAsync(title, "what happened"), Times.Once());
+        _dialogs.Verify(d => d.ShowMessageAsync("Error", It.IsAny<string>()), Times.Never());
+        CardOf(vm, 1).VersionDisplay.Should().Be("bbbbbbb", "the code is at that version, saved or not");
     }
 
     [Fact]
