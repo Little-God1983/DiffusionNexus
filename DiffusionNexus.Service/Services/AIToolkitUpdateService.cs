@@ -256,6 +256,7 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             // uv swaps a changed git commit by itself; pip keeps the old commit of diffusers while
             // the version number stays the same.
             progress?.Report("Removing leftovers of earlier updates...");
+            await RepairIncompletePackagesAsync(tool, repoDir, venvDir, progress, ct);
             RemoveIncompletePackages(venvDir, repoDir);
             // Nothing starts without it, so it does not go when the download would bring back the same one.
             string[] outdated = tool.IsUv || IsGitPackageTheOneAskedFor(repoDir, venvDir)
@@ -280,20 +281,38 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             progress?.Report("No requirements.txt found, skipping.");
         }
 
-        // The packages are what the toolkit asks for. Pressing again would not change what the check
-        // finds (such as a package the user added), so it must not keep the update available.
-        SetPackagesPending(venvDir, pending: false);
-
-        // 2c — do the packages fit together?
         RemoveIncompletePackages(venvDir, installedFrom: null);
+        // Without requirements nothing was repaired.
+        var broken = hasRequirements ? FindIncompletePackages(venvDir).Where(package => !package.HasComplete).ToList() : [];
+
+        // The packages are what the toolkit asks for. Pressing again would not change what the check
+        // finds (such as a package the user added), so it must not keep the update available. It can
+        // repair a package, such as when a running trainer held it or the internet was gone.
+        SetPackagesPending(venvDir, pending: broken.Any(package => package.CanBeRepaired));
+
+        // 2c — do the packages fit together? "check" does not see that the code of one is gone.
         progress?.Report("Checking that the packages fit together...");
         var checkResult = await RunPackageToolAsync(tool, "check", repoDir, venvDir, progress, ct);
-        if (!checkResult.Success)
+        if (!checkResult.Success || broken.Count > 0)
         {
-            Logger.Warning("AI-Toolkit packages in {Dir} do not fit together: {Output}", venvDir, checkResult.AllOutput);
+            var problems = new List<string>();
+            if (broken.Count > 0)
+            {
+                var names = string.Join(", ", broken);
+                Logger.Warning("AI-Toolkit packages in {Dir} are still half deleted: {Packages}", venvDir, names);
+                problems.Add($"These Python packages are half deleted and could not be repaired: {names}. "
+                    + "Close everything that uses the toolkit, then update it again.");
+            }
+
+            if (!checkResult.Success)
+            {
+                Logger.Warning("AI-Toolkit packages in {Dir} do not fit together: {Output}", venvDir, checkResult.AllOutput);
+                problems.Add("Its Python packages do not fit together:" + Environment.NewLine + DescribeMisfits(checkResult.AllOutput));
+            }
+
             return new UpdateResult(false, hash,
-                "The AI-Toolkit code is up to date, but its Python packages do not fit together, so training may not start:"
-                + Environment.NewLine + DescribeMisfits(checkResult.AllOutput) + AsLine(headersProblem))
+                "The AI-Toolkit code is up to date, but training may not start."
+                + Environment.NewLine + string.Join(Environment.NewLine, problems) + AsLine(headersProblem))
             {
                 IsUpToDate = !PackagesNeedUpdate(repoDir)
             };
@@ -471,34 +490,22 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
     {
         try
         {
-            var sitePackages = new DirectoryInfo(Path.Combine(venvDir, "Lib", "site-packages"));
-            if (!sitePackages.Exists)
-                return;
-
-            HashSet<string> broughtBack = installedFrom is null
-                ? []
-                : [LeftoverPackage, GitPackage, .. ReadRequirementLines(installedFrom)
-                    .Select(line => NormalizeName(Regex.Match(line, @"^\s*[A-Za-z0-9][A-Za-z0-9._-]*").Value.Trim()))];
-
-            foreach (var infos in sitePackages.GetDirectories("*" + DistInfo).GroupBy(PackageNameOf))
+            var broughtBack = installedFrom is null ? [] : PackagesThatAreBroughtBack(installedFrom);
+            foreach (var package in FindIncompletePackages(venvDir))
             {
-                var incomplete = infos.Where(info => !File.Exists(Path.Combine(info.FullName, "RECORD"))).ToList();
-                var hasComplete = infos.Except(incomplete)
-                    .Any(info => File.Exists(Path.Combine(info.FullName, "METADATA")));
-
-                if (incomplete.Count == 0 || (!hasComplete && !broughtBack.Contains(infos.Key)))
-                    continue;
-
-                if (hasComplete)
+                if (package.HasComplete)
                 {
                     // The folder belongs to the complete one.
-                    foreach (var info in incomplete)
+                    foreach (var info in package.Infos)
                         TryRemove(venvDir, [info.FullName]);
                     continue;
                 }
 
-                var code = Path.Combine(sitePackages.FullName, infos.Key);
-                var folders = incomplete.Select(info => info.FullName);
+                if (!broughtBack.Contains(package.Name) || package.PyTorchIndex is not null)
+                    continue;
+
+                var code = Path.Combine(package.Infos[0].Parent!.FullName, package.Name);
+                var folders = package.Infos.Select(info => info.FullName);
                 TryRemove(venvDir, [.. Directory.Exists(code) ? folders.Prepend(code) : folders]);
             }
         }
@@ -508,9 +515,102 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         }
     }
 
-    /// <summary>The name in <c>Huggingface.Hub-0.36.2.dist-info</c>, as <c>huggingface_hub</c>: all spellings are one package.</summary>
-    private static string PackageNameOf(DirectoryInfo info)
-        => NormalizeName(Regex.Replace(info.Name[..^DistInfo.Length], "-[^-]*$", ""));
+    /// <summary>
+    /// Installs every half deleted package again that the requirements do not bring back, such as a
+    /// dependency of another package, in exactly its version and without its own dependencies (issue
+    /// #691). Neither uv nor pip deletes anything before the download is there. It comes before the
+    /// requirements: uv stops at an info without METADATA, and pip when they ask for another version.
+    /// What is still broken after the requirements is in the result.
+    /// </summary>
+    private async Task RepairIncompletePackagesAsync(
+        PackageTool tool, string repoDir, string venvDir, IProgress<string>? progress, CancellationToken ct)
+    {
+        var broughtBack = PackagesThatAreBroughtBack(repoDir);
+        foreach (var package in FindIncompletePackages(venvDir))
+        {
+            if (package is not { HasComplete: false, CanBeRepaired: true }
+                || (package.PyTorchIndex is null && broughtBack.Contains(package.Name)))
+                continue;
+
+            progress?.Report($"Repairing {package.Name} {package.Version}, left half deleted by an earlier update...");
+            var result = await RunPackageToolAsync(tool,
+                (tool.IsUv ? $"install --no-deps --reinstall-package {package.Name} " : "install --progress-bar off --no-deps --ignore-installed ")
+                + (package.PyTorchIndex is { } index ? $"--index-url {index} " : "")
+                + $"{package.Name}=={package.Version}",
+                repoDir, venvDir, progress, ct);
+            if (!result.Success)
+                Logger.Warning("Could not repair {Package} {Version}: {Output}", package.Name, package.Version, result.Output);
+        }
+    }
+
+    /// <summary>The names of the packages that are installed right after, or that nobody needs.</summary>
+    private static HashSet<string> PackagesThatAreBroughtBack(string repoDir)
+        => [LeftoverPackage, GitPackage, .. ReadRequirementLines(repoDir)
+            .Select(line => NormalizeName(Regex.Match(line, @"^\s*[A-Za-z0-9][A-Za-z0-9._-]*").Value.Trim()))];
+
+    /// <summary>The packages with an info that has no RECORD.</summary>
+    private static List<IncompletePackage> FindIncompletePackages(string venvDir)
+    {
+        var packages = new List<IncompletePackage>();
+        try
+        {
+            var sitePackages = new DirectoryInfo(Path.Combine(venvDir, "Lib", "site-packages"));
+            if (!sitePackages.Exists)
+                return packages;
+
+            foreach (var infos in sitePackages.GetDirectories("*" + DistInfo)
+                .Where(info => DistInfoName.IsMatch(info.Name))
+                .GroupBy(info => NormalizeName(DistInfoName.Match(info.Name).Groups["name"].Value))
+                .OrderBy(infos => infos.Key, StringComparer.Ordinal))
+            {
+                // The newest first: the older ones are from updates before.
+                var incomplete = infos.Where(info => !File.Exists(Path.Combine(info.FullName, "RECORD")))
+                    .OrderByDescending(info => info.LastWriteTimeUtc)
+                    .ToList();
+                if (incomplete.Count > 0)
+                {
+                    packages.Add(new IncompletePackage(infos.Key, incomplete,
+                        HasComplete: infos.Except(incomplete).Any(info => File.Exists(Path.Combine(info.FullName, "METADATA")))));
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logger.Warning(ex, "Could not look for incomplete packages in {Dir}", venvDir);
+        }
+
+        return packages;
+    }
+
+    /// <summary>
+    /// The folder of a package info, such as <c>Huggingface.Hub-0.36.2.dist-info</c>. One that starts with
+    /// "~" is what pip moved away, and pip and uv ignore that themselves.
+    /// </summary>
+    private static readonly Regex DistInfoName = new(
+        @"^(?<name>[A-Za-z0-9][A-Za-z0-9._-]*)-(?<version>[A-Za-z0-9.!+_]+)\.dist-info$", RegexOptions.Compiled);
+
+    /// <summary>The build in a version such as <c>2.8.0+cu128</c>, for which PyTorch has an index of its own.</summary>
+    private static readonly Regex PyTorchBuild = new(@"\+(cu\d+|cpu|xpu|rocm[\d.]+)$", RegexOptions.Compiled);
+
+    /// <summary>A package and its infos that have no RECORD, the newest first.</summary>
+    private sealed record IncompletePackage(string Name, IReadOnlyList<DirectoryInfo> Infos, bool HasComplete)
+    {
+        public string Version { get; } = DistInfoName.Match(Infos[0].Name).Groups["version"].Value;
+
+        /// <summary>
+        /// Where a CUDA build comes from. PyPI would bring back one that does not use the graphics card,
+        /// so it is only ever repaired from here, also when the requirements name the package.
+        /// </summary>
+        public string? PyTorchIndex => PyTorchBuild.Match(Version) is { Success: true } build
+            ? "https://download.pytorch.org/whl/" + build.Groups[1].Value
+            : null;
+
+        /// <summary>With a direct_url.json it came from git or a file: PyPI may have another one of that version.</summary>
+        public bool CanBeRepaired { get; } = !File.Exists(Path.Combine(Infos[0].FullName, "direct_url.json"));
+
+        public override string ToString()
+            => $"{Name} {Version}" + (CanBeRepaired ? "" : " (not from PyPI, install it again yourself)");
+    }
 
     private static string NormalizeName(string package) => Regex.Replace(package, "[-_.]+", "_").ToLowerInvariant();
 

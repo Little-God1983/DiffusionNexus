@@ -335,13 +335,98 @@ public class AIToolkitUpdateServiceTests : IDisposable
         File.WriteAllText(Path.Combine(code, "__init__.py"), string.Empty);
         using var held = File.Open(Path.Combine(info, "METADATA"), FileMode.Open, FileAccess.Read, FileShare.Read);
 
-        await new AIToolkitUpdateService(new RecordingProcessRunner(responder: HeadChangesResponder())).UpdateAsync(_root);
+        var result = await new AIToolkitUpdateService(
+            new RecordingProcessRunner(responder: HeadChangesResponder())).UpdateAsync(_root);
 
         File.Exists(Path.Combine(code, "__init__.py")).Should().BeTrue("both go or neither");
         File.Exists(Path.Combine(info, "METADATA")).Should().BeTrue();
-        Directory.GetFileSystemEntries(Path.Combine(_root, "venv")).Select(Path.GetFileName)
+        Directory.GetDirectories(Path.Combine(_root, "venv")).Select(Path.GetFileName)
             .Should().BeEquivalentTo(["Lib", "Scripts"], "nothing is left beside the packages");
+        result.Success.Should().BeFalse("it is still half deleted");
+        result.Message.Should().Contain("torch 2.8.0");
     }
+
+    // ── Half deleted packages that nothing brings back (issue #691) ──
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WhenADependencyIsHalfDeletedThenItComesBackInItsVersionBeforeTheRequirements(bool withUv)
+    {
+        // The requirements do not name it, and neither uv nor pip says that it is broken.
+        CreateToolkit(withUv);
+        Directory.SetLastWriteTimeUtc(InstallDistInfo("Some.Other-0.9", withRecord: false), DateTime.UtcNow.AddDays(-1));
+        InstallDistInfo("some_other-1.0", withRecord: false);
+        // The requirements name this one, but PyPI has it without CUDA.
+        InstallDistInfo("torch-2.8.0+cu128", withRecord: false);
+        InstallDistInfo("~qdm-4.60.0", withRecord: false);   // pip's own leftover, it ignores that too
+        var runner = new RecordingProcessRunner(responder: Repairing(HeadChangesResponder()));
+
+        var result = await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        result.Success.Should().BeTrue(result.Message);
+        var install = withUv ? "pip install --no-deps --reinstall-package {0} " : "-u -m pip install --progress-bar off --no-deps --ignore-installed ";
+        RepairsIn(runner).Should().Equal(
+            string.Format(install, "some_other") + "some_other==1.0",
+            string.Format(install, "torch") + "--index-url https://download.pytorch.org/whl/cu128 torch==2.8.0+cu128");
+        runner.IndexOf(i => i.Arguments.EndsWith("torch==2.8.0+cu128")).Should().BeLessThan(
+            runner.IndexOf(i => i.Arguments.Contains("-r ")), "uv stops at an info without METADATA");
+        Directory.GetDirectories(Path.Combine(_root, "venv", "Lib", "site-packages")).Select(Path.GetFileName)
+            .Should().BeEquivalentTo(["some_other-1.0.dist-info", "torch-2.8.0+cu128.dist-info", "~qdm-4.60.0.dist-info"]);
+    }
+
+    [Fact]
+    public async Task WhenAHalfDeletedPackageCannotBeRepairedThenTheResultNamesItAndTheUpdateStaysAvailable()
+    {
+        CreateToolkit(withUv: true);
+        InstallDistInfo("torch-2.8.0+cu128", withRecord: false);
+        InstallDistInfo("other-1.0", withRecord: false);
+        var repairing = Repairing(HeadChangesResponder());
+        var runner = new RecordingProcessRunner(responder: (exe, args, dir) =>
+            args.EndsWith("torch==2.8.0+cu128") ? new ProcessResult(1, string.Empty, "no internet")
+            : args.EndsWith("pip check") ? new ProcessResult(1, "a requires b", string.Empty)
+            : repairing(exe, args, dir));
+
+        var result = await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        result.Success.Should().BeFalse();
+        result.Message.Should().Contain("torch 2.8.0+cu128").And.NotContain("other 1.0").And.Contain("a requires b");
+        result.IsUpToDate.Should().BeFalse("another press can repair it");
+        Directory.Exists(Path.Combine(_root, "venv", "Lib", "site-packages", "torch-2.8.0+cu128.dist-info")).Should().BeTrue();
+
+        var later = new RecordingProcessRunner(responder: Repairing(NoChangesResponder()));
+        (await new AIToolkitUpdateService(later).CheckForUpdatesAsync(_root)).IsUpdateAvailable.Should().BeTrue();
+        (await new AIToolkitUpdateService(later).UpdateAsync(_root)).Success.Should().BeTrue();
+        (await new AIToolkitUpdateService(later).CheckForUpdatesAsync(_root)).IsUpdateAvailable.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task WhenAHalfDeletedPackageDidNotComeFromPyPiThenItIsOnlyNamed()
+    {
+        // PyPI may have another one of that version.
+        CreateToolkit(withUv: true);
+        File.WriteAllText(Path.Combine(InstallDistInfo("other-1.0", withRecord: false), "direct_url.json"), "{}");
+        var runner = new RecordingProcessRunner(responder: Repairing(HeadChangesResponder()));
+
+        var result = await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        result.Success.Should().BeFalse();
+        result.Message.Should().Contain("other 1.0 (not from PyPI, install it again yourself)");
+        result.IsUpToDate.Should().BeTrue("another press would change nothing, so the button must not stay for it");
+        RepairsIn(runner).Should().BeEmpty();
+    }
+
+    /// <summary>Does what uv and pip do: the package is complete again.</summary>
+    private Func<string, string, string, ProcessResult> Repairing(Func<string, string, string, ProcessResult> other)
+        => (exe, args, dir) =>
+        {
+            if (args.Contains("--no-deps"))
+                InstallDistInfo(args[(args.LastIndexOf(' ') + 1)..].Replace("==", "-"), withRecord: true);
+            return other(exe, args, dir);
+        };
+
+    private static IEnumerable<string> RepairsIn(RecordingProcessRunner runner)
+        => runner.Invocations.Select(i => i.Arguments).Where(arguments => arguments.Contains("--no-deps"));
 
     [Fact]
     public async Task WhenTheToolkitIsCheckedWhileItIsUpdatedThenTheCheckStaysOutOfTheWay()
