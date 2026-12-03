@@ -54,47 +54,135 @@ public class AIToolkitUpdateServiceTests : IDisposable
             .Be(1, "16 concurrent same-key checks must collapse to a single git fetch");
     }
 
-    // ── Update ordering: git pull → package reinstalls ──
+    // ── Update ordering: git pull → packages of the pulled version → check ──
 
-    [Fact]
-    public async Task WhenUpdatePullsChangesThenReinstallsPackagesAfterPull()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WhenUpdatePullsChangesThenInstallsOnlyTheRequirementsAfterThePull(bool withUv)
     {
-        Directory.CreateDirectory(Path.Combine(_root, ".git"));
-        // venv with pip-only python (no uv) so the pip reinstall path is exercised.
-        var venvDir = Path.Combine(_root, "venv");
-        Directory.CreateDirectory(Path.Combine(venvDir, "Scripts"));
-        File.WriteAllText(Path.Combine(venvDir, "Scripts", "python.exe"), string.Empty);
-        File.WriteAllText(Path.Combine(_root, "requirements.txt"), "torch");
-
+        CreateToolkit(withUv);
         var runner = new RecordingProcessRunner(responder: HeadChangesResponder());
-        var service = new AIToolkitUpdateService(runner);
 
-        var result = await service.UpdateAsync(_root);
+        var result = await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
         result.Success.Should().BeTrue();
+        result.NewHash.Should().Be("bbbbbbb");
+        result.Message.Should().Be("Update completed successfully");
 
         var pull = runner.IndexOf(i =>
             i.Arguments == "pull --ff-only origin main" && i.WorkingDirectory == _root);
         var uninstall = runner.IndexOf(i => i.Arguments.Contains("pip uninstall diffusers"));
-        var hub = runner.IndexOf(i => i.Arguments.Contains("huggingface-hub"));
-        var transformers = runner.IndexOf(i => i.Arguments.Contains("pip install") && i.Arguments.Contains("transformers"));
+        var install = runner.IndexOf(i => i.Arguments.Contains("pip install"));
+        var check = runner.IndexOf(i => i.Arguments.EndsWith("pip check"));
 
         pull.Should().BeGreaterThanOrEqualTo(0);
         uninstall.Should().BeGreaterThan(pull, "diffusers is uninstalled after the pull");
-        hub.Should().BeGreaterThan(uninstall, "huggingface-hub is pinned after the uninstall");
-        transformers.Should().BeGreaterThan(hub, "transformers is upgraded after huggingface-hub");
+        install.Should().BeGreaterThan(uninstall, "the requirements bring diffusers back");
+        check.Should().BeGreaterThan(install, "what was installed is checked at the end");
+
+        // Issue #689: a separate "transformers -U" lifted packages the requirements do not name
+        // (kernels), and nothing brought those back.
+        runner.Invocations.Where(i => i.Arguments.Contains("pip install")).Should().ContainSingle(
+            "the requirements of the pulled version alone decide the packages")
+            .Which.Arguments.Should().EndWith($"-r \"{Path.Combine(_root, "requirements.txt")}\"");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WhenAnEarlierUpdateLeftPackagesOfANewerTransformersThenTheyAreRemovedBeforeTheRequirements(bool withUv)
+    {
+        CreateToolkit(withUv);
+        var runner = new RecordingProcessRunner(responder: HeadChangesResponder());
+
+        await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        var uninstall = runner.IndexOf(i => i.Arguments.Contains("pip uninstall"));
+        runner.Invocations[uninstall].Arguments.Split(' ')
+            .Should().Contain(["diffusers", "kernels", "httpx2", "httpcore2", "truststore"]);
+        runner.IndexOf(i => i.Arguments.Contains("pip install")).Should().BeGreaterThan(uninstall,
+            "a version that does need one of them gets it back from the requirements");
     }
 
     [Fact]
-    public async Task WhenUpdateFindsNoChangesThenSkipsReinstall()
+    public async Task WhenThereIsNothingNewToPullThenThePackagesAreStillBroughtInOrder()
+    {
+        // The update before this one left the packages broken or stopped halfway: the code is
+        // current, the packages are not.
+        CreateToolkit(withUv: true);
+        var runner = new RecordingProcessRunner(responder: NoChangesResponder());
+
+        var result = await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        result.Success.Should().BeTrue();
+        result.Message.Should().Be("Already up to date, packages checked");
+        runner.IndexOf(i => i.Arguments.Contains("pip uninstall") && i.Arguments.Contains("kernels"))
+            .Should().BeGreaterThanOrEqualTo(0);
+        runner.IndexOf(i => i.Arguments.Contains("pip install -r")).Should().BeGreaterThanOrEqualTo(0);
+    }
+
+    [Fact]
+    public async Task WhenTheRequirementsCannotBeInstalledThenTheUpdateIsNotASuccess()
+    {
+        CreateToolkit(withUv: true);
+        var head = HeadChangesResponder();
+        var runner = new RecordingProcessRunner(responder: (exe, args, dir) => args.Contains("pip install")
+            ? new ProcessResult(1, string.Empty, "No solution found")
+            : head(exe, args, dir));
+
+        var result = await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        result.Success.Should().BeFalse();
+        result.Message.Should().Contain("No solution found");
+    }
+
+    // The outputs of the first two are the real ones of a toolkit in the state of issue #689.
+    [Theory]
+    [InlineData(true, "", "Using Python 3.12.10 environment at: venv\nChecked 170 packages in 15ms\nFound 1 incompatibility\n"
+        + "The package `kernels` requires `huggingface-hub>=1.32.0`, but `1.23.0` is installed\n",
+        "The package `kernels` requires `huggingface-hub>=1.32.0`, but `1.23.0` is installed")]
+    [InlineData(false, "kernels 0.19.1 has requirement huggingface-hub>=1.32.0, but you have huggingface-hub 1.23.0.\n", "",
+        "kernels 0.19.1 has requirement huggingface-hub>=1.32.0, but you have huggingface-hub 1.23.0.")]
+    [InlineData(false, "timm 1.0.22 requires torch, which is not installed.\n", "WARNING: Ignoring invalid distribution ~ip\n",
+        "timm 1.0.22 requires torch, which is not installed.")]
+    public async Task WhenThePackagesDoNotFitTogetherThenTheResultSaysSoAndIsNotASuccess(
+        bool withUv, string checkOutput, string checkError, string expectedReason)
+    {
+        CreateToolkit(withUv);
+        var head = HeadChangesResponder();
+        var runner = new RecordingProcessRunner(responder: (exe, args, dir) => args.EndsWith("pip check")
+            ? new ProcessResult(1, checkOutput, checkError)
+            : head(exe, args, dir));
+
+        var result = await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        result.Success.Should().BeFalse();
+        result.NewHash.Should().Be("bbbbbbb");
+        result.Message.Should().Contain("do not fit together").And.EndWith(expectedReason);
+        result.Message.Should().NotContain("Checked 170 packages", "only the misfits are worth reading");
+    }
+
+    [Fact]
+    public async Task WhenAForkHasNoRequirementsFileThenItUpdatesAndKeepsItsPackages()
+    {
+        CreateToolkit(withUv: true);
+        File.Delete(Path.Combine(_root, "requirements.txt"));
+        var runner = new RecordingProcessRunner(responder: HeadChangesResponder());
+
+        var result = await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        result.Success.Should().BeTrue();
+        runner.IndexOf(i => i.Arguments.Contains("pip uninstall") || i.Arguments.Contains("pip install"))
+            .Should().Be(-1, "nothing would bring an uninstalled package back");
+    }
+
+    [Fact]
+    public async Task WhenUpdateFindsNoChangesAndThereIsNoVenvThenSkipsReinstall()
     {
         Directory.CreateDirectory(Path.Combine(_root, ".git"));
-        // Same pre/post hash → no changes → reinstall must be skipped.
-        var runner = new RecordingProcessRunner(
-            responder: (_, args, _) => args == "rev-parse --short HEAD"
-                ? new ProcessResult(0, "deadbee", string.Empty)
-                : args == "rev-parse --abbrev-ref HEAD"
-                    ? new ProcessResult(0, "main", string.Empty)
-                    : new ProcessResult(0, string.Empty, string.Empty));
+        // Same pre/post hash and no venv → nothing to do.
+        var runner = new RecordingProcessRunner(responder: NoChangesResponder());
 
         var service = new AIToolkitUpdateService(runner);
 
@@ -137,6 +225,27 @@ public class AIToolkitUpdateServiceTests : IDisposable
         pip.Environment.Should().ContainKey("PATH");
         pip.Environment["PATH"].Should().StartWith(Path.Combine(venvDir, "Scripts"));
     }
+
+    /// <summary>A git clone with a requirements.txt and a venv, with or without uv in it.</summary>
+    private void CreateToolkit(bool withUv)
+    {
+        Directory.CreateDirectory(Path.Combine(_root, ".git"));
+        var scripts = Path.Combine(_root, "venv", "Scripts");
+        Directory.CreateDirectory(scripts);
+        File.WriteAllText(Path.Combine(scripts, "python.exe"), string.Empty);
+        if (withUv)
+            File.WriteAllText(Path.Combine(scripts, "uv.exe"), string.Empty);
+        File.WriteAllText(Path.Combine(_root, "requirements.txt"), "torch");
+    }
+
+    /// <summary>Responder for a clone that is already at the newest commit.</summary>
+    private static Func<string, string, string, ProcessResult> NoChangesResponder()
+        => (_, args, _) => args switch
+        {
+            "rev-parse --short HEAD" => new ProcessResult(0, "deadbee", string.Empty),
+            "rev-parse --abbrev-ref HEAD" => new ProcessResult(0, "main", string.Empty),
+            _ => new ProcessResult(0, string.Empty, string.Empty)
+        };
 
     /// <summary>
     /// Responder that returns two different short hashes for successive

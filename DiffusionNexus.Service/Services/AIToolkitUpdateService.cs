@@ -6,15 +6,24 @@ using Serilog;
 namespace DiffusionNexus.Service.Services;
 
 /// <summary>
-/// Update service for AI-Toolkit installations. Mirrors the AI-Toolkit
-/// update.bat: pull the repo, then reinstall the Python packages whose
-/// version constraints commonly drift (diffusers / huggingface-hub /
-/// transformers) and finally re-run requirements.txt. Prefers <c>uv</c>
-/// from the venv when available and falls back to <c>pip</c> otherwise.
+/// Update service for AI-Toolkit installations: pull the repo, install what the
+/// requirements.txt of the pulled version asks for, then check that the installed
+/// packages fit together. The requirements alone decide the versions, so nothing is
+/// upgraded beside them (issue #689). Prefers <c>uv</c> from the venv when available
+/// and falls back to <c>pip</c> otherwise.
 /// </summary>
 public sealed class AIToolkitUpdateService : IInstallerUpdateService
 {
     private static readonly ILogger Logger = Log.ForContext<AIToolkitUpdateService>();
+
+    /// <summary>
+    /// Uninstalled before the requirements are installed, which bring back those they need.
+    /// <c>diffusers</c> is pinned to a git commit, and pip keeps the old commit while the version
+    /// number stays the same. The others came with a newer transformers: updates up to issue #689
+    /// upgraded it first and the requirements then took it back, without them. <c>kernels</c>
+    /// keeps the older transformers from loading, <c>httpx2</c> and the packages it needs are unused.
+    /// </summary>
+    private const string PackagesToUninstall = "diffusers kernels httpx2 httpcore2 truststore";
 
     private readonly IProcessRunner _processRunner;
 
@@ -149,14 +158,16 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         var hasChanges = preHash.Success && postHash.Success &&
             !string.Equals(preHash.Output.Trim(), postHash.Output.Trim(), StringComparison.Ordinal);
 
-        if (!hasChanges)
+        // ── Step 2: Bring the Python packages to what the pulled version asks for ──
+        // Also without new commits: an earlier update may have left the packages broken or have
+        // failed between the pull and the packages.
+        var venvDir = Path.Combine(repoDir, "venv");
+        if (!hasChanges && !Directory.Exists(venvDir))
         {
-            progress?.Report("Already up to date — skipping reinstall.");
+            progress?.Report("Already up to date.");
             return new UpdateResult(true, hash, "Already up to date");
         }
 
-        // ── Step 2: Reinstall Python packages ──
-        var venvDir = Path.Combine(repoDir, "venv");
         if (!Directory.Exists(venvDir))
         {
             progress?.Report($"venv not found at {venvDir} — skipping package reinstall.");
@@ -174,46 +185,28 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         // Prefer the venv-local uv (matches update.bat); fall back to pip when uv is absent.
         var uvExe = ResolveVenvUvExecutable(venvDir);
 
-        // 2a — uninstall diffusers
-        progress?.Report("Uninstalling diffusers...");
-        var uninstallSuccess = false;
-        if (uvExe is not null)
-        {
-            var uvUninstall = await RunIsolatedAsync(uvExe, "pip uninstall diffusers", repoDir, progress, "uv", ct, venvDir);
-            uninstallSuccess = uvUninstall.Success;
-            if (!uninstallSuccess)
-                progress?.Report("uv pip uninstall failed, falling back to pip...");
-        }
-        if (!uninstallSuccess)
-        {
-            // -y suppresses the interactive confirmation prompt that pip uninstall asks for.
-            await RunIsolatedAsync(pythonExe, "-u -m pip uninstall diffusers -y", repoDir, progress, "pip", ct, venvDir);
-        }
-
-        // 2b — pin huggingface-hub (transformers requires <1.0)
-        progress?.Report("Fixing huggingface-hub version...");
-        var hubResult = await InstallPackageAsync(
-            uvExe, pythonExe, repoDir, venvDir, progress, ct,
-            uvArgs: "pip install \"huggingface-hub>=0.34.0,<1.0\"",
-            pipArgs: "-u -m pip install --progress-bar off \"huggingface-hub>=0.34.0,<1.0\"");
-        if (!hubResult.Success)
-            return new UpdateResult(false, hash, $"huggingface-hub install failed: {hubResult.Output}");
-
-        // 2c — upgrade transformers
-        progress?.Report("Upgrading transformers...");
-        var trfResult = await InstallPackageAsync(
-            uvExe, pythonExe, repoDir, venvDir, progress, ct,
-            uvArgs: "pip install transformers -U",
-            pipArgs: "-u -m pip install --progress-bar off transformers -U");
-        if (!trfResult.Success)
-            return new UpdateResult(false, hash, $"transformers install failed: {trfResult.Output}");
-
-        // 2d — requirements.txt
         var requirementsPath = Path.Combine(repoDir, "requirements.txt");
         if (File.Exists(requirementsPath))
         {
+            // 2a — uninstall what the requirements install would leave in the wrong version
+            progress?.Report("Uninstalling diffusers and leftovers of earlier updates...");
+            var uninstallSuccess = false;
+            if (uvExe is not null)
+            {
+                var uvUninstall = await RunIsolatedAsync(uvExe, $"pip uninstall {PackagesToUninstall}", repoDir, progress, "uv", ct, venvDir);
+                uninstallSuccess = uvUninstall.Success;
+                if (!uninstallSuccess)
+                    progress?.Report("uv pip uninstall failed, falling back to pip...");
+            }
+            if (!uninstallSuccess)
+            {
+                // -y suppresses the interactive confirmation prompt that pip uninstall asks for.
+                await RunIsolatedAsync(pythonExe, $"-u -m pip uninstall {PackagesToUninstall} -y", repoDir, progress, "pip", ct, venvDir);
+            }
+
+            // 2b — requirements.txt
             progress?.Report("Installing requirements...");
-            var reqResult = await InstallPackageAsync(
+            var reqResult = await RunUvOrPipAsync(
                 uvExe, pythonExe, repoDir, venvDir, progress, ct,
                 uvArgs: $"pip install -r \"{requirementsPath}\"",
                 pipArgs: $"-u -m pip install --progress-bar off -r \"{requirementsPath}\"");
@@ -225,12 +218,42 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             progress?.Report("No requirements.txt found, skipping.");
         }
 
+        // 2c — do the packages fit together?
+        progress?.Report("Checking that the packages fit together...");
+        var checkResult = await RunUvOrPipAsync(
+            uvExe, pythonExe, repoDir, venvDir, progress, ct,
+            uvArgs: "pip check",
+            pipArgs: "-u -m pip check");
+        if (!checkResult.Success)
+        {
+            Logger.Warning("AI-Toolkit packages in {Dir} do not fit together: {Output}", venvDir, checkResult.AllOutput);
+            return new UpdateResult(false, hash,
+                "The AI-Toolkit code is up to date, but its Python packages do not fit together, so training may not start:"
+                + Environment.NewLine + DescribeMisfits(checkResult.AllOutput));
+        }
+
         progress?.Report($"Update complete. Version: {hash ?? "unknown"}");
 
-        return new UpdateResult(true, hash, "Update completed successfully");
+        return new UpdateResult(true, hash,
+            hasChanges ? "Update completed successfully" : "Already up to date, packages checked");
     }
 
-    private Task<CommandResult> InstallPackageAsync(
+    /// <summary>
+    /// Picks the lines that name a misfit out of the output of <c>uv pip check</c> or
+    /// <c>pip check</c>, which also holds counts and warnings. The whole output when there are none.
+    /// </summary>
+    private static string DescribeMisfits(string checkOutput)
+    {
+        var misfits = checkOutput
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(line => line.Contains(" requires ", StringComparison.Ordinal)
+                || line.Contains(" has requirement ", StringComparison.Ordinal))
+            .ToList();
+
+        return misfits.Count > 0 ? string.Join(Environment.NewLine, misfits) : checkOutput;
+    }
+
+    private Task<CommandResult> RunUvOrPipAsync(
         string? uvExe, string pythonExe, string workingDir, string venvDir,
         IProgress<string>? progress, CancellationToken ct,
         string uvArgs, string pipArgs)
@@ -402,7 +425,10 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
 
             return result.ExitCode == 0
                 ? new CommandResult(true, output)
-                : new CommandResult(false, string.IsNullOrEmpty(error) ? output : error);
+                : new CommandResult(false, string.IsNullOrEmpty(error) ? output : error)
+                {
+                    AllOutput = $"{output}{Environment.NewLine}{error}".Trim()
+                };
         }
         catch (OperationCanceledException)
         {
@@ -465,5 +491,9 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "PYENV_ROOT", "PYENV_VERSION"
     };
 
-    private sealed record CommandResult(bool Success, string Output);
+    private sealed record CommandResult(bool Success, string Output)
+    {
+        /// <summary>stdout and stderr: a warning on stderr hides stdout in <see cref="Output"/>.</summary>
+        public string AllOutput { get; init; } = Output;
+    }
 }

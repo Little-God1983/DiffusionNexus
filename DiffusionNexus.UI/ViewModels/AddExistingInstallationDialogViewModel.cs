@@ -9,6 +9,23 @@ namespace DiffusionNexus.UI.ViewModels;
 
 public partial class AddExistingInstallationDialogViewModel : ViewModelBase
 {
+    /// <summary>
+    /// Scripts the installer puts beside an AI-Toolkit that do not start it. They are listed, but
+    /// never selected on their own: F-This-Noise.bat ends all Node.js processes on the PC (issue #689).
+    /// </summary>
+    private static readonly HashSet<string> NeverPreselected = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "F-This-Noise.bat",
+        "Update-AI-Toolkit.bat",
+        "Update-AI-Toolkit-Legacy.bat"
+    };
+
+    /// <summary>
+    /// Start scripts of an AI-Toolkit, best first: the one of the installer, one the user wrote,
+    /// the one in the repository.
+    /// </summary>
+    private static readonly string[] AIToolkitStartScripts = ["Start-AI-Toolkit.bat", "run.bat", "run_windows.bat"];
+
     private readonly string _initialPath;
 
     [ObservableProperty]
@@ -133,9 +150,10 @@ public partial class AddExistingInstallationDialogViewModel : ViewModelBase
         ScanForExecutables();
 
         // Use the provided executable, falling back to the scanned list
-        SelectedExecutable = !string.IsNullOrWhiteSpace(executablePath)
-            ? executablePath
-            : FoundExecutables.FirstOrDefault() ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(executablePath))
+            SelectedExecutable = executablePath;
+        else
+            SelectBestExecutable();
 
         OutputFolderPath = !string.IsNullOrWhiteSpace(outputFolderPath)
             ? outputFolderPath
@@ -211,10 +229,8 @@ public partial class AddExistingInstallationDialogViewModel : ViewModelBase
             // Ignore access errors
         }
 
-        if (FoundExecutables.Count > 0)
-        {
-            SelectedExecutable = FoundExecutables[0];
-        }
+        SelectedExecutable = FoundExecutables
+            .FirstOrDefault(file => !NeverPreselected.Contains(Path.GetFileName(file))) ?? string.Empty;
     }
 
     private void InferType()
@@ -517,6 +533,18 @@ public partial class AddExistingInstallationDialogViewModel : ViewModelBase
     /// </summary>
     private void SelectBestExecutable()
     {
+        if (SelectedType == InstallerType.AIToolkit)
+        {
+            // In the picked folder first, then in the toolkit's own folder when that is a subfolder.
+            var toolkitFolder = Path.GetFileName(FindAIToolkitInSubfolders(_initialPath)) ?? string.Empty;
+            SelectedExecutable = AIToolkitStartScripts
+                .Concat(AIToolkitStartScripts.Select(script => Path.Combine(toolkitFolder, script)))
+                .Select(script => FoundExecutables.FirstOrDefault(file =>
+                    string.Equals(file, script, StringComparison.OrdinalIgnoreCase)))
+                .FirstOrDefault(file => file is not null) ?? SelectedExecutable;
+            return;
+        }
+
         // Preferred executable per type
         var preferred = SelectedType switch
         {
@@ -527,7 +555,6 @@ public partial class AddExistingInstallationDialogViewModel : ViewModelBase
             InstallerType.InvokeAI => "invoke.bat",
             InstallerType.FluxGym => "run.bat",
             InstallerType.SwarmUI => "launch-windows.bat",
-            InstallerType.AIToolkit => "run.bat",
             _ => null
         };
 
