@@ -1228,6 +1228,7 @@ public partial class App : Application
             if (mainViewModel.StatusBar?.UnifiedConsole is { } unifiedConsole)
             {
                 unifiedConsole.SetUpdateDelegate(installerManagerVm.UpdatePackageByIdAsync);
+                unifiedConsole.SetLaunchGuard(installerManagerVm.MayLaunchAsync);
 
                 installerManagerVm.InstallerUpdateStateChanged += (_, e) =>
                     unifiedConsole.OnExternalUpdateStateChanged(e);

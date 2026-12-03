@@ -375,6 +375,7 @@ public partial class InstallerManagerViewModel : ViewModelBase
                 card.ConsoleLines.Add(line);
         }
 
+        ContinueUpdateOn(card);
         return card;
     }
 
@@ -419,8 +420,24 @@ public partial class InstallerManagerViewModel : ViewModelBase
 
     // ── Card action handlers ──
 
+    /// <summary>
+    /// False, and says why, while an update changes the folder of this package: it would start from half
+    /// an environment and hold files the update has to replace. The Unified Console asks here too.
+    /// </summary>
+    public async Task<bool> MayLaunchAsync(int packageId)
+    {
+        if (FindCard(packageId) is not { } card
+            || _runningUpdates.FirstOrDefault(u => u.IsSameInstallation(card)) is not { } running)
+            return true;
+
+        await ShowWaitForUpdateAsync("Cannot Launch", running);
+        return false;
+    }
+
     private async Task OnLaunchRequestedAsync(InstallerPackageCardViewModel card)
     {
+        if (!await MayLaunchAsync(card.Id)) return;
+
         if (string.IsNullOrWhiteSpace(card.ExecutablePath))
         {
             await _dialogService.ShowMessageAsync("No Executable", "No executable path configured for this installation.");
@@ -445,6 +462,8 @@ public partial class InstallerManagerViewModel : ViewModelBase
 
     private async Task OnRestartRequestedAsync(InstallerPackageCardViewModel card)
     {
+        if (!await MayLaunchAsync(card.Id)) return;
+
         card.ConsoleLines.Clear();
         card.DetectedWebUrl = null;
         await _processManager.RestartAsync(card.Id);
@@ -498,6 +517,13 @@ public partial class InstallerManagerViewModel : ViewModelBase
         if (_processManager.IsRunning(card.Id))
         {
             await _dialogService.ShowMessageAsync("Cannot Remove", "Please stop the running process before removing.");
+            return;
+        }
+
+        // Only its own update: that one saves the new version to the row at its end.
+        if (_runningUpdates.FirstOrDefault(u => u.Card.Id == card.Id) is { } running)
+        {
+            await ShowWaitForUpdateAsync("Cannot Remove", running);
             return;
         }
 
@@ -654,6 +680,12 @@ public partial class InstallerManagerViewModel : ViewModelBase
         if (_processManager.IsRunning(card.Id))
         {
             await _dialogService.ShowMessageAsync("Cannot Delete", "Please stop the running process before deleting.");
+            return;
+        }
+
+        if (_runningUpdates.FirstOrDefault(u => u.Concerns(card)) is { } running)
+        {
+            await ShowWaitForUpdateAsync("Cannot Delete", running);
             return;
         }
 
@@ -1063,6 +1095,7 @@ public partial class InstallerManagerViewModel : ViewModelBase
         card.WorkloadsRequested += OnWorkloadsRequestedAsync;
         card.OpenFolderRequested += OnOpenFolderRequested;
         card.EngineUninstallRequested += UninstallEngineAsync;
+        ContinueUpdateOn(card);
         return card;
     }
 
@@ -1889,10 +1922,75 @@ public partial class InstallerManagerViewModel : ViewModelBase
             return;
         }
 
+        // Two updates must never work on one environment at once. Asked before anything else, because the
+        // steps before the update itself can take a while. By folder too: a toolkit can be added by its
+        // own folder and by the one around it.
+        if (_runningUpdates.FirstOrDefault(u => u.Concerns(card)) is { } running)
+        {
+            _unifiedLogger.Info(LogCategory.Installation, card.Name,
+                $"Update not started: {running.Card.Name} is already being updated.");
+            await _dialogService.ShowMessageAsync("Update already running",
+                $"{running.Card.Name} is already being updated. Follow it in the Unified Console.");
+            return;
+        }
+
+        var update = new RunningUpdate(card);
+        _runningUpdates.Add(update);
+        try
+        {
+            await RunUpdateAsync(service, update);
+        }
+        finally
+        {
+            _runningUpdates.Remove(update);
+        }
+    }
+
+    private Task ShowWaitForUpdateAsync(string title, RunningUpdate running) =>
+        _dialogService.ShowMessageAsync(title,
+            $"{running.Card.Name} is being updated. Try again when that is done. Follow it in the Unified Console.");
+
+    // The updates that were asked for and are not over yet. UI thread only.
+    private readonly List<RunningUpdate> _runningUpdates = [];
+
+    /// <summary>One update, with the card that shows it now: a reloaded list has new cards.</summary>
+    private sealed class RunningUpdate(InstallerPackageCardViewModel card)
+    {
+        public InstallerPackageCardViewModel Card { get; set; } = card;
+
+        /// <summary>The folder it changes, also when the path of the package is edited meanwhile.</summary>
+        public string Folder { get; } = card.InstallationPath;
+
+        public bool Concerns(InstallerPackageCardViewModel other) =>
+            other.Id == Card.Id
+            || FolderPathMatch.Contains(Folder, other.InstallationPath)
+            || FolderPathMatch.Contains(other.InstallationPath, Folder);
+
+        /// <summary>
+        /// Whether the other one starts from the files this update changes. Another app in a folder
+        /// around or inside it does not: it has an environment of its own.
+        /// </summary>
+        public bool IsSameInstallation(InstallerPackageCardViewModel other) =>
+            Concerns(other) && (other.Type == Card.Type || FolderPathMatch.AreSame(Folder, other.InstallationPath));
+    }
+
+    // A card made while its package is updated shows that update from now on, and its end.
+    private void ContinueUpdateOn(InstallerPackageCardViewModel card)
+    {
+        if (_runningUpdates.FirstOrDefault(u => u.Card.Id == card.Id) is not { } update) return;
+
+        card.IsUpdateAvailable = update.Card.IsUpdateAvailable;
+        card.UpdateStatusMessage = update.Card.UpdateStatusMessage;
+        card.IsUpdating = update.Card.IsUpdating;
+        update.Card = card;
+    }
+
+    private async Task RunUpdateAsync(IInstallerUpdateService service, RunningUpdate update)
+    {
         // The Engine is not updated under itself: the console's Stop asks first while a generation
         // runs on it, which an update here could not. Checked before the confirmation below, so an
         // update that cannot run asks nothing first.
-        if (card.IsEngine && EngineInUse())
+        if (update.Card.IsEngine && EngineInUse())
         {
             await ShowEngineBusyForUpdateAsync();
             return;
@@ -1901,125 +1999,149 @@ public partial class InstallerManagerViewModel : ViewModelBase
         // Some updates are not a plain move forward (ComfyUI on the Manager's stable channel
         // switches BACK to the newest release and may set the database aside). The badge may
         // also be stale, so ask the service now and get the user's agreement to its exact text.
-        if (!await ConfirmUpdateIfNeededAsync(service, card))
+        if (!await ConfirmUpdateIfNeededAsync(service, update.Card))
             return;
 
         // No start of the Engine from the folder this update changes, whoever asks (the Canvas, a
         // feature). Granted only with nothing running or booting from it; released as soon as the
         // update itself ends, not when its result dialog closes.
-        using var maintenance = new ReleaseOnce(card.IsEngine && _engine is not null ? await _engine.TryBeginMaintenanceAsync() : null);
-        if (card.IsEngine && _engine is not null && !maintenance.Holds)
+        using var maintenance = new ReleaseOnce(update.Card.IsEngine && _engine is not null ? await _engine.TryBeginMaintenanceAsync() : null);
+        if (update.Card.IsEngine && _engine is not null && !maintenance.Holds)
         {
             await ShowEngineBusyForUpdateAsync();
             return;
         }
 
-        // Auto-stop the running instance before updating
-        if (card.IsRunning)
+        // Auto-stop the running instance before updating, also one that was started from another entry
+        // of the same installation: it holds the same files.
+        var runningCards = InstallerCards
+            .Where(c => c.Id != update.Card.Id && !c.IsEngine && update.IsSameInstallation(c))
+            .Prepend(update.Card)
+            .Where(c => c.IsRunning)
+            .ToList();
+        foreach (var card in runningCards)
         {
-            _unifiedLogger.Info(LogCategory.Installation, card.Name,
-                "Stopping running instance before update...");
+            _unifiedLogger.Info(LogCategory.Installation, card.Name, "Stopping running instance before update...");
             await _processManager.StopAsync(card.Id);
-
-            // Brief wait to let the process exit cleanly
-            await Task.Delay(1000);
         }
+
+        // Brief wait to let the process exit cleanly
+        if (runningCards.Count > 0)
+            await Task.Delay(1000);
 
         // Open the unified console panel so the user can follow progress
         UnifiedConsolePanelRequested?.Invoke(this, EventArgs.Empty);
 
-        card.IsUpdating = true;
-        card.UpdateStatusMessage = "Starting update...";
-        _unifiedLogger.Info(LogCategory.Installation, card.Name, "Starting update...");
+        update.Card.IsUpdating = true;
+        update.Card.UpdateStatusMessage = "Starting update...";
+        _unifiedLogger.Info(LogCategory.Installation, update.Card.Name, "Starting update...");
 
         // Notify subscribers (e.g., Unified Console tabs) that update has started
         InstallerUpdateStateChanged?.Invoke(this, new InstallerUpdateStateEventArgs(
-            card.Id, IsUpdating: true, IsUpdateAvailable: card.IsUpdateAvailable, UpdateSummary: null));
+            update.Card.Id, IsUpdating: true, IsUpdateAvailable: update.Card.IsUpdateAvailable, UpdateSummary: null));
 
         var progress = new Progress<string>(msg =>
         {
-            card.UpdateStatusMessage = msg;
-            _unifiedLogger.Info(LogCategory.Installation, card.Name, msg);
+            update.Card.UpdateStatusMessage = msg;
+            _unifiedLogger.Info(LogCategory.Installation, update.Card.Name, msg);
         });
 
         // Right before the try whose finally ends it: nothing between Begin and the try can throw, so the
         // catalog apply is never held by an update that is not running (#618 review).
-        var updateRunning = _installActivity?.Begin(card.Name);
+        var updateRunning = _installActivity?.Begin(update.Card.Name);
         try
         {
             UpdateResult result;
             try
             {
-                result = await service.UpdateAsync(card.InstallationPath, progress);
+                result = await service.UpdateAsync(update.Folder, progress);
             }
             finally
             {
                 maintenance.Dispose();
             }
+
+            if (result.IsUpToDate)
+                update.Card.IsUpdateAvailable = false;
+
+            await SaveUpdatedVersionAsync(update, result);
+
             if (result.Success)
             {
-                card.IsUpdateAvailable = false;
-
-                // Persist new version
-                if (result.NewHash is not null)
-                {
-                    var entity = await _unitOfWork.InstallerPackages.GetByIdAsync(card.Id);
-                    if (entity is not null)
-                    {
-                        entity.Version = result.NewHash;
-                        entity.IsUpdateAvailable = false;
-                        await _unitOfWork.SaveChangesAsync();
-
-                        // Update the card's version display
-                        var branch = string.IsNullOrWhiteSpace(entity.Branch) ? null : entity.Branch;
-                        card.VersionDisplay = branch is not null ? $"{branch}@{result.NewHash}" : result.NewHash;
-                    }
-                }
-
-                _unifiedLogger.Info(LogCategory.Installation, card.Name,
+                _unifiedLogger.Info(LogCategory.Installation, update.Card.Name,
                     $"Update complete: {result.Message}");
 
                 // Notify subscribers BEFORE the dialog so the Unified Console tabs
                 // update immediately instead of waiting for the user to dismiss it.
                 InstallerUpdateStateChanged?.Invoke(this, new InstallerUpdateStateEventArgs(
-                    card.Id, IsUpdating: false, IsUpdateAvailable: false, UpdateSummary: "Up to date"));
+                    update.Card.Id, IsUpdating: false, IsUpdateAvailable: false, UpdateSummary: "Up to date"));
 
                 await _dialogService.ShowMessageAsync("Update Complete", result.Message);
             }
             else
             {
-                _unifiedLogger.Error(LogCategory.Installation, card.Name,
+                _unifiedLogger.Error(LogCategory.Installation, update.Card.Name,
                     $"Update failed: {result.Message}");
 
                 // Notify subscribers BEFORE the dialog
                 InstallerUpdateStateChanged?.Invoke(this, new InstallerUpdateStateEventArgs(
-                    card.Id, IsUpdating: false, IsUpdateAvailable: card.IsUpdateAvailable, UpdateSummary: null));
+                    update.Card.Id, IsUpdating: false, IsUpdateAvailable: update.Card.IsUpdateAvailable, UpdateSummary: null));
 
                 await _dialogService.ShowMessageAsync("Update Failed", result.Message);
             }
         }
         catch (Exception ex)
         {
-            Serilog.Log.Error(ex, "Failed to update installation {Name}", card.Name);
-            _unifiedLogger.Error(LogCategory.Installation, card.Name,
+            Serilog.Log.Error(ex, "Failed to update installation {Name}", update.Card.Name);
+            _unifiedLogger.Error(LogCategory.Installation, update.Card.Name,
                 $"Update error: {ex.Message}", ex);
 
             // Notify subscribers BEFORE the dialog
             InstallerUpdateStateChanged?.Invoke(this, new InstallerUpdateStateEventArgs(
-                card.Id, IsUpdating: false, IsUpdateAvailable: card.IsUpdateAvailable, UpdateSummary: null));
+                update.Card.Id, IsUpdating: false, IsUpdateAvailable: update.Card.IsUpdateAvailable, UpdateSummary: null));
 
             await _dialogService.ShowMessageAsync("Error", $"Update failed: {ex.Message}");
         }
         finally
         {
-            card.IsUpdating = false;
-            card.UpdateStatusMessage = null;
+            update.Card.IsUpdating = false;
+            update.Card.UpdateStatusMessage = null;
             updateRunning?.Dispose();
 
             // Safety net: always ensure subscribers know updating has stopped,
             // even if an earlier notification was missed.
             InstallerUpdateStateChanged?.Invoke(this, new InstallerUpdateStateEventArgs(
-                card.Id, IsUpdating: false, IsUpdateAvailable: card.IsUpdateAvailable, UpdateSummary: null));
+                update.Card.Id, IsUpdating: false, IsUpdateAvailable: update.Card.IsUpdateAvailable, UpdateSummary: null));
+        }
+    }
+
+    /// <summary>
+    /// Persists the new version, also when the update failed after the code had moved (#689). When that
+    /// fails it is only logged: the user has to see how the update itself ended.
+    /// </summary>
+    private async Task SaveUpdatedVersionAsync(RunningUpdate update, UpdateResult result)
+    {
+        if (result.NewHash is null) return;
+
+        try
+        {
+            var entity = await _unitOfWork.InstallerPackages.GetByIdAsync(update.Card.Id);
+            if (entity is null) return;
+
+            // Update the card's version display
+            var branch = string.IsNullOrWhiteSpace(entity.Branch) ? null : entity.Branch;
+            update.Card.VersionDisplay = branch is not null ? $"{branch}@{result.NewHash}" : result.NewHash;
+
+            entity.Version = result.NewHash;
+            if (result.IsUpToDate)
+                entity.IsUpdateAvailable = false;
+            await _unitOfWork.SaveChangesAsync();
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Error(ex, "Failed to save the new version of {Name}", update.Card.Name);
+            _unifiedLogger.Warn(LogCategory.Installation, update.Card.Name,
+                $"The new version {result.NewHash} could not be saved: {ex.Message}");
         }
     }
 
@@ -2100,7 +2222,9 @@ public partial class InstallerManagerViewModel : ViewModelBase
     private async Task CheckCardForUpdatesAsync(InstallerPackageCardViewModel card)
     {
         var service = _updateServices.FirstOrDefault(s => s.SupportedTypes.Contains(card.Type));
-        if (service is null) return;
+
+        // The running update says itself what is left to update when it ends.
+        if (service is null || card.IsUpdating) return;
 
         try
         {
@@ -2109,7 +2233,8 @@ public partial class InstallerManagerViewModel : ViewModelBase
 
             Dispatcher.UIThread.Post(() =>
             {
-                card.IsUpdateAvailable = result.IsUpdateAvailable;
+                if (!card.IsUpdating)
+                    card.IsUpdateAvailable = result.IsUpdateAvailable;
             });
 
             if (result.IsUpdateAvailable)

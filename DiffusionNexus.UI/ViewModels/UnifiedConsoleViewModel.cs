@@ -27,6 +27,7 @@ public partial class UnifiedConsoleViewModel : ViewModelBase, IDisposable
     private IServiceProvider? _serviceProvider;
     private IDatasetEventAggregator? _eventAggregator;
     private Func<int, Task>? _updatePackageFunc;
+    private Func<int, Task<bool>>? _mayLaunchFunc;
     private readonly List<LogEntry> _allEntries = [];
     private readonly object _entriesLock = new();
     private IDisposable? _logSubscription;
@@ -538,6 +539,10 @@ public partial class UnifiedConsoleViewModel : ViewModelBase, IDisposable
 
     #region Instance Management
 
+    // The packages that are being updated, and whether each still has an update: rebuilt tabs take it
+    // over from here. UI thread only.
+    private readonly Dictionary<int, bool> _updatingPackages = [];
+
     private async Task LoadInstancesAsync()
     {
         if (_serviceProvider is null) return;
@@ -567,6 +572,12 @@ public partial class UnifiedConsoleViewModel : ViewModelBase, IDisposable
                     {
                         tab.IsRunning = true;
                         tab.DetectedWebUrl = _processManager.GetDetectedUrl(package.Id);
+                    }
+
+                    if (_updatingPackages.TryGetValue(package.Id, out var updateAvailable))
+                    {
+                        tab.IsUpdating = true;
+                        tab.IsUpdateAvailable = updateAvailable;
                     }
 
                     InstanceTabs.Add(tab);
@@ -616,6 +627,8 @@ public partial class UnifiedConsoleViewModel : ViewModelBase, IDisposable
     {
         try
         {
+            if (_mayLaunchFunc is not null && !await _mayLaunchFunc(tab.PackageId)) return;
+
             using var scope = _serviceProvider!.CreateScope();
             var unitOfWork = scope.ServiceProvider.GetRequiredService<DataAccess.UnitOfWork.IUnitOfWork>();
             var package = await unitOfWork.InstallerPackages.GetByIdAsync(tab.PackageId);
@@ -658,6 +671,8 @@ public partial class UnifiedConsoleViewModel : ViewModelBase, IDisposable
             if (_engineControl is not null) _ = _engineControl.RestartAsync();
             return;
         }
+
+        if (_mayLaunchFunc is not null && !await _mayLaunchFunc(tab.PackageId)) return;
         await _processManager.RestartAsync(tab.PackageId);
     }
 
@@ -709,6 +724,16 @@ public partial class UnifiedConsoleViewModel : ViewModelBase, IDisposable
     }
 
     /// <summary>
+    /// Registers the question whether a package may be started now. Wired in App.axaml.cs to
+    /// <c>InstallerManagerViewModel.MayLaunchAsync</c>, which knows the folders that are being updated:
+    /// a tab only knows its own update, not one of another entry of the same folder.
+    /// </summary>
+    public void SetLaunchGuard(Func<int, Task<bool>> mayLaunchFunc)
+    {
+        _mayLaunchFunc = mayLaunchFunc;
+    }
+
+    /// <summary>
     /// Handles update state changes from the Installer Manager so the console tabs stay in sync.
     /// </summary>
     public void OnExternalUpdateStateChanged(InstallerUpdateStateEventArgs e)
@@ -717,6 +742,11 @@ public partial class UnifiedConsoleViewModel : ViewModelBase, IDisposable
 
         Dispatcher.UIThread.Post(() =>
         {
+            if (e.IsUpdating)
+                _updatingPackages[e.PackageId] = e.IsUpdateAvailable;
+            else
+                _updatingPackages.Remove(e.PackageId);
+
             var tab = InstanceTabs.FirstOrDefault(t => t.PackageId == e.PackageId);
             if (tab is null) return;
 
@@ -740,7 +770,9 @@ public partial class UnifiedConsoleViewModel : ViewModelBase, IDisposable
     private async Task CheckForUpdatesAsync(InstanceTabItem tab)
     {
         var updateService = ResolveUpdateService(tab.Type);
-        if (updateService is null) return;
+
+        // The running update says itself what is left to update when it ends.
+        if (updateService is null || tab.IsUpdating) return;
 
         try
         {
@@ -748,6 +780,8 @@ public partial class UnifiedConsoleViewModel : ViewModelBase, IDisposable
             var result = await updateService.CheckForUpdatesAsync(tab.InstallationPath, ct: cts.Token);
             Dispatcher.UIThread.Post(() =>
             {
+                if (tab.IsUpdating) return;
+
                 tab.IsUpdateAvailable = result.IsUpdateAvailable;
                 tab.UpdateSummary = result.Summary;
             });

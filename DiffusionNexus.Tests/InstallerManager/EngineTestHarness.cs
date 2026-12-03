@@ -37,7 +37,8 @@ internal static class EngineTestHarness
         BaseModelFolderRegistrar? registrar = null,
         IInstallActivity? installActivity = null,
         Mock<IConfigurationCheckerService>? checkerMock = null,
-        IRemovalFileSystem? removalFileSystem = null)
+        IRemovalFileSystem? removalFileSystem = null,
+        Action? onSave = null)
     {
         var repo = new Mock<IInstallerPackageRepository>();
         repo.Setup(r => r.GetAllAsync(It.IsAny<CancellationToken>()))
@@ -53,6 +54,12 @@ internal static class EngineTestHarness
         var uow = new Mock<IUnitOfWork>();
         uow.Setup(u => u.InstallerPackages).Returns(repo.Object);
         uow.Setup(u => u.SaveChangesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(1);
+        if (onSave is not null)
+        {
+            repo.Setup(r => r.GetByIdAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync((int id, CancellationToken _) => packages.FirstOrDefault(p => p.Id == id));
+            uow.Setup(u => u.SaveChangesAsync(It.IsAny<CancellationToken>())).Callback(onSave).ReturnsAsync(1);
+        }
 
         // Only wired when a test actually supplies folders — otherwise _unitOfWork.AppSettings
         // stays null, and ResolveSharedModelRootsAsync's catch → [] path (relied on by the other
