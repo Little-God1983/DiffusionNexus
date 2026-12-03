@@ -8,6 +8,7 @@ using DiffusionNexus.Domain.Services;
 using DiffusionNexus.Domain.Services.UnifiedLogging;
 using DiffusionNexus.Inference.Abstractions;
 using DiffusionNexus.Inference.StableDiffusionCpp;
+using DiffusionNexus.Service.Services.Imaging;
 using DiffusionNexus.UI.Models.Pipelines;
 using DiffusionNexus.UI.Services;
 using DiffusionNexus.UI.Services.Diffusion;
@@ -117,7 +118,7 @@ public sealed partial class AnimeToRealPipelineRunViewModel : PipelineRunViewMod
         double width = 1024, height = 1024;
         try
         {
-            using var codec = SkiaSharp.SKCodec.Create(path);
+            using var codec = SkiaPixels.OpenCodec(path);
             if (codec is not null && codec.Info is { Width: > 0, Height: > 0 } info)
             {
                 width = info.Width;
