@@ -30,7 +30,14 @@ public sealed record UpdateCheckResult(
 public sealed record UpdateResult(
     bool Success,
     string? NewHash,
-    string Message);
+    string Message)
+{
+    /// <summary>
+    /// Whether nothing is left to update. Can be true for a failure too: everything was installed, but
+    /// the result has a problem that another update would not solve.
+    /// </summary>
+    public bool IsUpToDate { get; init; } = Success;
+}
 
 /// <summary>
 /// Service for checking and applying updates to installer packages.

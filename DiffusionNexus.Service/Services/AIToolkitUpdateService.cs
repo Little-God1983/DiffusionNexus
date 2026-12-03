@@ -11,8 +11,8 @@ namespace DiffusionNexus.Service.Services;
 /// requirements.txt of the pulled version asks for, then check that the installed
 /// packages fit together. The requirements alone decide the versions, so nothing is
 /// upgraded beside them (issue #689). Prefers the toolkit's own <c>uv</c> when available
-/// and falls back to <c>pip</c> otherwise. Until the check passed, the packages count as an
-/// available update, so a failed update can be repeated.
+/// and falls back to <c>pip</c> otherwise. Until the requirements are installed, the packages
+/// count as an available update, so an update that stopped halfway can be repeated.
 /// </summary>
 public sealed class AIToolkitUpdateService : IInstallerUpdateService
 {
@@ -26,8 +26,10 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
     /// </summary>
     private const string LeftoverPackage = "kernels";
 
-    /// <summary>Lies in the environment from before its packages are touched until they passed the check.</summary>
+    /// <summary>Lies in the environment from before its packages are touched until the requirements are installed.</summary>
     internal const string PackagesPendingMarker = "diffusion-nexus-packages-pending.txt";
+
+    private const string DistInfo = ".dist-info";
 
     private readonly IProcessRunner _processRunner;
 
@@ -198,8 +200,10 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             // uv swaps a changed git commit by itself; pip keeps the old commit of diffusers while
             // the version number stays the same.
             progress?.Report("Removing leftovers of earlier updates...");
+            string[] outdated = tool.IsUv ? [LeftoverPackage] : ["diffusers", LeftoverPackage];
+            RemoveIncompletePackages(venvDir, outdated);
             var uninstallResult = await RunPackageToolAsync(tool,
-                tool.IsUv ? $"uninstall {LeftoverPackage}" : $"uninstall diffusers {LeftoverPackage} -y",
+                $"uninstall {string.Join(' ', outdated)}{(tool.IsUv ? "" : " -y")}",
                 repoDir, venvDir, progress, ct);
             if (!uninstallResult.Success)
                 return PackagesNotUpdated(hash, $"old packages could not be removed: {uninstallResult.Output}");
@@ -217,7 +221,12 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             progress?.Report("No requirements.txt found, skipping.");
         }
 
+        // The packages are what the toolkit asks for. Pressing again would not change what the check
+        // finds (such as a package the user added), so it must not keep the update available.
+        SetPackagesPending(venvDir, pending: false);
+
         // 2c — do the packages fit together?
+        RemoveIncompletePackages(venvDir, uninstalledAnyway: []);
         progress?.Report("Checking that the packages fit together...");
         var checkResult = await RunPackageToolAsync(tool, "check", repoDir, venvDir, progress, ct);
         if (!checkResult.Success)
@@ -225,10 +234,12 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             Logger.Warning("AI-Toolkit packages in {Dir} do not fit together: {Output}", venvDir, checkResult.AllOutput);
             return new UpdateResult(false, hash,
                 "The AI-Toolkit code is up to date, but its Python packages do not fit together, so training may not start:"
-                + Environment.NewLine + DescribeMisfits(checkResult.AllOutput));
+                + Environment.NewLine + DescribeMisfits(checkResult.AllOutput))
+            {
+                IsUpToDate = !PackagesNeedUpdate(repoDir)
+            };
         }
 
-        SetPackagesPending(venvDir, pending: false);
         progress?.Report($"Update complete. Version: {hash ?? "unknown"}");
 
         return new UpdateResult(true, hash,
@@ -244,7 +255,10 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         var misfits = checkOutput
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Where(line => line.Contains(" requires ", StringComparison.Ordinal)
-                || line.Contains(" has requirement ", StringComparison.Ordinal))
+                || line.Contains(" has requirement ", StringComparison.Ordinal)
+                // uv: one package installed twice, then a line "- <path>" for each
+                || line.Contains(" has multiple installed distributions", StringComparison.Ordinal)
+                || line.StartsWith("- ", StringComparison.Ordinal))
             .ToList();
 
         return misfits.Count > 0 ? string.Join(Environment.NewLine, misfits) : checkOutput;
@@ -313,6 +327,79 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         {
             Logger.Warning(ex, "Could not {Action} {Marker}", pending ? "write" : "delete", marker);
         }
+    }
+
+    /// <summary>
+    /// Removes package infos without a RECORD. A file that was held during an update leaves one behind;
+    /// neither uv nor pip can uninstall it, and "check" reports the package as installed twice. Removed
+    /// only beside a complete info of the same package, or, together with the package's folder, when the
+    /// package is one of <paramref name="uninstalledAnyway"/>. What cannot be removed stays whole: the
+    /// next step then says what is wrong.
+    /// </summary>
+    private static void RemoveIncompletePackages(string venvDir, IReadOnlyCollection<string> uninstalledAnyway)
+    {
+        try
+        {
+            var sitePackages = new DirectoryInfo(Path.Combine(venvDir, "Lib", "site-packages"));
+            if (!sitePackages.Exists)
+                return;
+
+            foreach (var infos in sitePackages.GetDirectories("*" + DistInfo).GroupBy(PackageNameOf))
+            {
+                var incomplete = infos.Where(info => !File.Exists(Path.Combine(info.FullName, "RECORD"))).ToList();
+                var hasComplete = infos.Except(incomplete)
+                    .Any(info => File.Exists(Path.Combine(info.FullName, "METADATA")));
+
+                if (incomplete.Count == 0 || (!hasComplete && !uninstalledAnyway.Contains(infos.Key)))
+                    continue;
+
+                // With a complete info the folder belongs to that one.
+                var code = Path.Combine(sitePackages.FullName, infos.Key);
+                if (!hasComplete && Directory.Exists(code) && !TryRemove(code, venvDir))
+                    continue;
+
+                foreach (var info in incomplete)
+                    TryRemove(info.FullName, venvDir);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logger.Warning(ex, "Could not look for incomplete packages in {Dir}", venvDir);
+        }
+    }
+
+    /// <summary>The name in <c>Huggingface.Hub-0.36.2.dist-info</c>, as <c>huggingface_hub</c>: all spellings are one package.</summary>
+    private static string PackageNameOf(DirectoryInfo info)
+        => Regex.Replace(Regex.Replace(info.Name[..^DistInfo.Length], "-[^-]*$", ""), "[-_.]+", "_").ToLowerInvariant();
+
+    /// <summary>
+    /// Moves the folder out of the packages first: that works as a whole or not at all, so a held file
+    /// leaves nothing half deleted there.
+    /// </summary>
+    private static bool TryRemove(string folder, string venvDir)
+    {
+        var removed = Path.Combine(venvDir, $"diffusion-nexus-removed-{Guid.NewGuid():N}");
+        try
+        {
+            Directory.Move(folder, removed);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logger.Warning(ex, "Could not remove {Folder}", folder);
+            return false;
+        }
+
+        Logger.Information("Removed {Folder}, left behind by an earlier update", folder);
+        try
+        {
+            Directory.Delete(removed, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logger.Warning(ex, "Could not delete {Folder}", removed);
+        }
+
+        return true;
     }
 
     /// <summary>

@@ -122,7 +122,6 @@ public class AIToolkitUpdateServiceTests : IDisposable
     [Theory]
     [InlineData("pip uninstall")]
     [InlineData("pip install")]
-    [InlineData("pip check")]
     public async Task WhenThePackagesFailThenTheUpdateStaysAvailableUntilOneSucceeds(string failingStep)
     {
         CreateToolkit(withUv: true);
@@ -143,6 +142,22 @@ public class AIToolkitUpdateServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task WhenOnlyTheCheckFailsThenTheUpdateDoesNotStayAvailable()
+    {
+        // The requirements are installed, so another press would change nothing: a package the user
+        // added may never fit, and the button must not stay for that.
+        CreateToolkit(withUv: true);
+
+        var result = await new AIToolkitUpdateService(
+            new RecordingProcessRunner(responder: FailingAt("pip check", "broken"))).UpdateAsync(_root);
+
+        result.Success.Should().BeFalse();
+        result.IsUpToDate.Should().BeTrue("the button goes now, not only at the next start");
+        (await new AIToolkitUpdateService(new RecordingProcessRunner(responder: NoChangesResponder()))
+            .CheckForUpdatesAsync(_root)).IsUpdateAvailable.Should().BeFalse();
+    }
+
+    [Fact]
     public async Task WhenTheAppIsClosedDuringThePackagesThenTheNextStartKnows()
     {
         CreateToolkit(withUv: true);
@@ -151,15 +166,110 @@ public class AIToolkitUpdateServiceTests : IDisposable
         var seen = new List<bool>();
         var runner = new RecordingProcessRunner(responder: (exe, args, dir) =>
         {
-            if (args.Contains("pip uninstall") || args.Contains("pip install"))
+            if (args.Contains("pip uninstall") || args.Contains("pip install") || args.EndsWith("pip check"))
                 seen.Add(File.Exists(marker));
             return head(exe, args, dir);
         });
 
         await new AIToolkitUpdateService(runner).UpdateAsync(_root);
 
-        seen.Should().Equal(true, true);
-        File.Exists(marker).Should().BeFalse("the packages passed the check");
+        seen.Should().Equal([true, true, false], "the packages are finished once the requirements are installed");
+        File.Exists(marker).Should().BeFalse();
+    }
+
+    // ── Package info that a file held during an update left behind ──
+
+    [Theory]
+    [InlineData("tqdm-4.60.0", "tqdm-4.67.3")]
+    [InlineData("Huggingface.Hub-0.36.2", "huggingface_hub-1.23.0")]
+    public async Task WhenAnOldDistInfoWithoutARecordLiesBesideACompleteOneThenItIsGoneBeforeTheCheck(string old, string complete)
+    {
+        CreateToolkit(withUv: true);
+        var oldInfo = InstallDistInfo(old, withRecord: false);
+        var completeInfo = InstallDistInfo(complete, withRecord: true);
+        bool? oldAtCheck = null;
+        var head = HeadChangesResponder();
+        var runner = new RecordingProcessRunner(responder: (exe, args, dir) =>
+        {
+            if (args.EndsWith("pip check"))
+                oldAtCheck = Directory.Exists(oldInfo);
+            return head(exe, args, dir);
+        });
+
+        (await new AIToolkitUpdateService(runner).UpdateAsync(_root)).Success.Should().BeTrue();
+
+        oldAtCheck.Should().BeFalse();
+        File.Exists(Path.Combine(completeInfo, "RECORD")).Should().BeTrue();
+        Directory.GetFileSystemEntries(Path.Combine(_root, "venv")).Select(Path.GetFileName)
+            .Should().BeEquivalentTo(["Lib", "Scripts"], "nothing is left beside the packages either");
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task WhenThereIsNoSecondCompleteDistInfoThenNoneIsRemoved(bool firstHasRecord, bool? secondHasRecord)
+    {
+        CreateToolkit(withUv: true);
+        var infos = new List<string> { InstallDistInfo("tqdm-4.60.0", firstHasRecord), InstallDistInfo("tqdm_extra-1.0", true) };
+        if (secondHasRecord is { } withRecord)
+            infos.Add(InstallDistInfo("tqdm-4.67.3", withRecord));
+
+        await new AIToolkitUpdateService(new RecordingProcessRunner(responder: HeadChangesResponder())).UpdateAsync(_root);
+
+        infos.Should().OnlyContain(info => Directory.Exists(info));
+    }
+
+    [Fact]
+    public async Task WhenTheOldDistInfoIsStillHeldThenItStaysWholeAndTheUpdateGoesOn()
+    {
+        CreateToolkit(withUv: true);
+        var oldInfo = InstallDistInfo("tqdm-4.60.0", withRecord: false);
+        InstallDistInfo("tqdm-4.67.3", withRecord: true);
+        using var held = File.Open(Path.Combine(oldInfo, "METADATA"), FileMode.Open, FileAccess.Read, FileShare.Read);
+        var runner = new RecordingProcessRunner(responder: HeadChangesResponder());
+
+        await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        File.Exists(Path.Combine(oldInfo, "METADATA")).Should().BeTrue("a half deleted one would be worse");
+        runner.IndexOf(i => i.Arguments.EndsWith("pip check")).Should().BeGreaterThanOrEqualTo(0, "the check reports it");
+    }
+
+    [Theory]
+    [InlineData(true, "kernels")]
+    [InlineData(false, "kernels")]
+    [InlineData(false, "diffusers")]
+    public async Task WhenAPackageToUninstallHasNoRecordThenItIsRemovedByHand(bool withUv, string package)
+    {
+        // Neither uv nor pip can uninstall it, so every later update would stop there.
+        CreateToolkit(withUv);
+        var info = InstallDistInfo($"{package}-0.19.1", withRecord: false);
+        var code = Path.Combine(Path.GetDirectoryName(info)!, package);
+        Directory.CreateDirectory(code);
+        File.WriteAllText(Path.Combine(code, "__init__.py"), string.Empty);
+        bool? thereAtUninstall = null;
+        var head = HeadChangesResponder();
+        var runner = new RecordingProcessRunner(responder: (exe, args, dir) =>
+        {
+            if (args.Contains("pip uninstall"))
+                thereAtUninstall = Directory.Exists(info) || Directory.Exists(code);
+            return head(exe, args, dir);
+        });
+
+        (await new AIToolkitUpdateService(runner).UpdateAsync(_root)).Success.Should().BeTrue();
+
+        thereAtUninstall.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task WhenAPackageToUninstallIsCompleteThenItIsLeftToTheTool()
+    {
+        CreateToolkit(withUv: true);
+        var info = InstallDistInfo("kernels-0.19.1", withRecord: true);
+
+        await new AIToolkitUpdateService(new RecordingProcessRunner(responder: HeadChangesResponder())).UpdateAsync(_root);
+
+        Directory.Exists(info).Should().BeTrue("the fake uv removes nothing");
     }
 
     // The bounds are the ones transformers 5.5.3 and 4.57.3 name in their METADATA.
@@ -316,6 +426,9 @@ public class AIToolkitUpdateServiceTests : IDisposable
         "kernels 0.19.1 has requirement huggingface-hub>=1.32.0, but you have huggingface-hub 1.23.0.")]
     [InlineData(false, "timm 1.0.22 requires torch, which is not installed.\n", "WARNING: Ignoring invalid distribution ~ip\n",
         "timm 1.0.22 requires torch, which is not installed.")]
+    [InlineData(true, "", "Checked 170 packages in 15ms\nFound 1 incompatibility\n"
+        + "The package `tqdm` has multiple installed distributions:\n  - C:/a/tqdm-4.60.0.dist-info\n  - C:/a/tqdm-4.70.1.dist-info\n",
+        "The package `tqdm` has multiple installed distributions:\n- C:/a/tqdm-4.60.0.dist-info\n- C:/a/tqdm-4.70.1.dist-info")]
     public async Task WhenThePackagesDoNotFitTogetherThenTheResultSaysSoAndIsNotASuccess(
         bool withUv, string checkOutput, string checkError, string expectedReason)
     {
@@ -329,7 +442,7 @@ public class AIToolkitUpdateServiceTests : IDisposable
 
         result.Success.Should().BeFalse();
         result.NewHash.Should().Be("bbbbbbb");
-        result.Message.Should().Contain("do not fit together").And.EndWith(expectedReason);
+        result.Message.Should().Contain("do not fit together").And.EndWith(expectedReason.ReplaceLineEndings());
         result.Message.Should().NotContain("Checked 170 packages", "only the misfits are worth reading");
     }
 
@@ -406,6 +519,16 @@ public class AIToolkitUpdateServiceTests : IDisposable
         if (withUv)
             File.WriteAllText(Path.Combine(scripts, "uv.exe"), string.Empty);
         File.WriteAllText(Path.Combine(_root, "requirements.txt"), "torch");
+    }
+
+    private string InstallDistInfo(string nameAndVersion, bool withRecord)
+    {
+        var info = Path.Combine(_root, "venv", "Lib", "site-packages", $"{nameAndVersion}.dist-info");
+        Directory.CreateDirectory(info);
+        File.WriteAllText(Path.Combine(info, "METADATA"), string.Empty);
+        if (withRecord)
+            File.WriteAllText(Path.Combine(info, "RECORD"), string.Empty);
+        return info;
     }
 
     private void InstallTransformersAndKernels(string kernelsBound, string? kernelsVersion)
