@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using DiffusionNexus.Service.Services.Imaging;
 using DiffusionNexus.UI.Models;
 using DiffusionNexus.UI.Models.Distiller;
 using DiffusionNexus.UI.Services;
@@ -97,7 +98,7 @@ public class MetadataDistillerServiceTests
             result.Written.Should().Be(1);
             var outFile = Path.Combine(outDir, Path.GetFileName(src));
 
-            using var decoded = SkiaSharp.SKBitmap.Decode(outFile);
+            using var decoded = SkiaPixels.Decode(outFile);
             (decoded!.Width, decoded.Height).Should().Be((64, 32));
 
             var chunks = PngChunkReader.ReadTextChunks(outFile);

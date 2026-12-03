@@ -145,7 +145,10 @@ public sealed class ImagePreprocessor
             // Full decode via the canonical SKBitmap.Decode path. Every Skia
             // codec supports this; channel order / alpha / colorspace get
             // resolved correctly inside libskia regardless of source format.
-            using var originalBitmap = SKBitmap.Decode(filePath);
+            // Through a .NET stream: Skia's own file handle is inherited by child processes, which
+            // then keep the image locked.
+            using var decodeStream = File.OpenRead(filePath);
+            using var originalBitmap = SKBitmap.Decode(decodeStream);
             if (originalBitmap is null)
             {
                 var msg = "Decoder accepted the file header but produced no bitmap. " +

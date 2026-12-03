@@ -11,6 +11,7 @@ using DiffusionNexus.Domain.Services.UnifiedLogging;
 using DiffusionNexus.Inference.Abstractions;
 using DiffusionNexus.Inference.Models;
 using DiffusionNexus.Inference.StableDiffusionCpp;
+using DiffusionNexus.Service.Services.Imaging;
 using DiffusionNexus.UI.DiffusionCanvas;
 using DiffusionNexus.UI.Services.Diffusion;
 using DiffusionNexus.UI.Services.Lora;
@@ -1747,7 +1748,7 @@ public partial class DiffusionCanvasViewModel : ObservableObject, IDisposable
         // received (flattened onto the neutral fill), so it is the "original" the result must match.
         try
         {
-            using var original = SKBitmap.Decode(regionImagePath);
+            using var original = SkiaPixels.Decode(regionImagePath);
             if (original is null || original.Width != width || original.Height != height)
             {
                 EmitWarning("The region could not be re-read, so the kept pixels will come back as the backend returns them.");

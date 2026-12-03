@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using DiffusionNexus.Service.Services.Imaging;
 using SkiaSharp;
 
 namespace DiffusionNexus.UI.Services.Distiller;
@@ -45,7 +46,7 @@ internal static class PngReencoder
     {
         if (string.IsNullOrEmpty(sourcePath) || !File.Exists(sourcePath)) return null;
 
-        using var decoded = SKBitmap.Decode(sourcePath);
+        using var decoded = SkiaPixels.Decode(sourcePath);
         if (decoded is null || decoded.Width <= 0 || decoded.Height <= 0) return null;
 
         var (tw, th) = TargetSize(decoded.Width, decoded.Height, maxDimension);

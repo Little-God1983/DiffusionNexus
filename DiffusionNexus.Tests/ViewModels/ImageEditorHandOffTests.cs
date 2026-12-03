@@ -1,4 +1,5 @@
 using DiffusionNexus.Tests.Helpers;
+using DiffusionNexus.Service.Services.Imaging;
 using DiffusionNexus.UI.ImageEditor;
 using DiffusionNexus.UI.ImageEditor.Services;
 using DiffusionNexus.UI.Services;
@@ -113,7 +114,7 @@ public sealed class ImageEditorHandOffTests : IDisposable
 
         handOff!.IsCopy.Should().BeTrue("the other tool must get the edits");
         Path.GetExtension(handOff.Path).Should().Be(".png");
-        using (var codec = SKCodec.Create(handOff.Path)) codec!.EncodedFormat.Should().Be(SKEncodedImageFormat.Png);
+        using (var codec = SkiaPixels.OpenCodec(handOff.Path)) codec!.EncodedFormat.Should().Be(SKEncodedImageFormat.Png);
         File.Delete(handOff.Path);
     }
 

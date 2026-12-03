@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using DiffusionNexus.Service.Services.Imaging;
 using FluentAssertions;
 using SkiaSharp;
@@ -66,6 +67,91 @@ public class SkiaPixelsTests
         {
             File.Delete(path);
         }
+    }
+
+    /// <summary>
+    /// Skia's own path overloads open the file with an inheritable handle. A process started while
+    /// the file was open kept it locked until that process ended, so deleting or overwriting the
+    /// image failed long after it had been read.
+    /// </summary>
+    [Fact]
+    public void OpenCodec_ProcessStartedWhileOpen_DoesNotKeepTheFileLocked()
+    {
+        var path = WritePng(16, 8);
+        Process? child = null;
+        try
+        {
+            using (var codec = SkiaPixels.OpenCodec(path))
+            {
+                codec.Should().NotBeNull();
+                child = Process.Start(new ProcessStartInfo("ping", "-n 30 127.0.0.1")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                });
+            }
+
+            var delete = () => File.Delete(path);
+
+            delete.Should().NotThrow();
+            child!.HasExited.Should().BeFalse("the check only means something while the process runs");
+        }
+        finally
+        {
+            child?.Kill();
+            child?.WaitForExit();
+            child?.Dispose();
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void Decode_ReadsAFileThatIsStillOpenForWriting()
+    {
+        var path = WritePng(16, 8);
+        try
+        {
+            using var writer = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+
+            using var bitmap = SkiaPixels.Decode(path);
+
+            bitmap.Should().NotBeNull();
+            (bitmap!.Width, bitmap.Height).Should().Be((16, 8));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void Decode_UnreadableFile_ReturnsNull()
+    {
+        var path = WritePng(16, 8);
+        try
+        {
+            using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                SkiaPixels.Decode(path).Should().BeNull("the file is locked");
+
+            File.WriteAllBytes(path, [1, 2, 3, 4]);
+            SkiaPixels.Decode(path).Should().BeNull("the file is not an image");
+        }
+        finally
+        {
+            File.Delete(path); // also proves that a rejected file is closed again
+        }
+
+        SkiaPixels.Decode(path).Should().BeNull("the file does not exist");
+    }
+
+    private static string WritePng(int width, int height)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"dn-codec-{Guid.NewGuid():N}.png");
+        using var bitmap = new SKBitmap(width, height);
+        bitmap.Erase(SKColors.CornflowerBlue);
+        SkiaPixels.SavePng(bitmap, path);
+        return path;
     }
 
     [Fact]

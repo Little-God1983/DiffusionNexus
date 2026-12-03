@@ -1,3 +1,4 @@
+using DiffusionNexus.Service.Services.Imaging;
 using DiffusionNexus.UI.ImageEditor;
 using DiffusionNexus.UI.ImageEditor.Services;
 using FluentAssertions;
@@ -66,8 +67,8 @@ public class ImageEditorCoreLayerTransformTests : IDisposable
             _sut.CommitPendingOperations();
             _sut.SaveImage(path).Should().BeTrue();
 
-            using var saved = SKBitmap.Decode(path);
-            saved.GetPixel(10, 50).Alpha.Should().Be(0, "the layer moved 60 px right, so the left edge is now empty");
+            using var saved = SkiaPixels.Decode(path);
+            saved!.GetPixel(10, 50).Alpha.Should().Be(0, "the layer moved 60 px right, so the left edge is now empty");
             saved.GetPixel(80, 50).Should().Be(SKColors.Red);
         }
         finally
