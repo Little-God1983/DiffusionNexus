@@ -324,6 +324,55 @@ public class AIToolkitUpdateServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task WhenTheInfoOfAHalfDeletedPackageIsHeldThenItsCodeStaysToo()
+    {
+        // uv takes an info without its code for installed: the update would be a success and the
+        // package could not be imported.
+        CreateToolkit(withUv: true);
+        var info = InstallDistInfo("torch-2.8.0", withRecord: false);
+        var code = Path.Combine(Path.GetDirectoryName(info)!, "torch");
+        Directory.CreateDirectory(code);
+        File.WriteAllText(Path.Combine(code, "__init__.py"), string.Empty);
+        using var held = File.Open(Path.Combine(info, "METADATA"), FileMode.Open, FileAccess.Read, FileShare.Read);
+
+        await new AIToolkitUpdateService(new RecordingProcessRunner(responder: HeadChangesResponder())).UpdateAsync(_root);
+
+        File.Exists(Path.Combine(code, "__init__.py")).Should().BeTrue("both go or neither");
+        File.Exists(Path.Combine(info, "METADATA")).Should().BeTrue();
+        Directory.GetFileSystemEntries(Path.Combine(_root, "venv")).Select(Path.GetFileName)
+            .Should().BeEquivalentTo(["Lib", "Scripts"], "nothing is left beside the packages");
+    }
+
+    [Fact]
+    public async Task WhenTheToolkitIsCheckedWhileItIsUpdatedThenTheCheckStaysOutOfTheWay()
+    {
+        // Another entry of the same toolkit, so the window does not know that it is this one: the
+        // unfinished packages are not an update, and a second fetch can make the pull fail.
+        var toolkit = Path.Combine(_root, "AI-Toolkit");
+        Directory.CreateDirectory(Path.Combine(toolkit, ".git"));
+        Directory.CreateDirectory(Path.Combine(toolkit, "venv", "Scripts"));
+        File.WriteAllText(Path.Combine(toolkit, "venv", "Scripts", "python.exe"), string.Empty);
+        File.WriteAllText(Path.Combine(toolkit, "requirements.txt"), "torch");
+        var head = HeadChangesResponder();
+        AIToolkitUpdateService service = null!;
+        Task<UpdateCheckResult>? during = null;
+        var runner = new RecordingProcessRunner(responder: (exe, args, dir) =>
+        {
+            if (args.Contains("pip install"))
+                during = service.CheckForUpdatesAsync(toolkit);
+            return head(exe, args, dir);
+        });
+        service = new AIToolkitUpdateService(runner);
+
+        (await service.UpdateAsync(_root)).Success.Should().BeTrue();
+
+        (await during!).IsUpdateAvailable.Should().BeFalse();
+        runner.CountByArguments("fetch --all").Should().Be(1, "only the update itself");
+        await service.CheckForUpdatesAsync(toolkit);
+        runner.CountByArguments("fetch --all").Should().Be(2, "the update is over");
+    }
+
+    [Fact]
     public async Task WhenAPackageToUninstallIsCompleteThenItIsLeftToTheTool()
     {
         CreateToolkit(withUv: true);

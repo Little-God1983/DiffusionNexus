@@ -70,6 +70,10 @@ public class UnifiedConsoleUpdateStateTests
         asked.Should().Equal(7);
         _unitOfWork.Verify(u => u.InstallerPackages.GetByIdAsync(7, It.IsAny<CancellationToken>()),
             mayLaunch ? Times.Once() : Times.Never(), "that is the first step of a start");
+
+        console.RestartInstanceCommand.Execute(console.InstanceTabs.Single());
+        Dispatcher.UIThread.RunJobs();
+        asked.Should().Equal([7, 7], "a restart ends with a start");
     }
 
     [AvaloniaTheory]

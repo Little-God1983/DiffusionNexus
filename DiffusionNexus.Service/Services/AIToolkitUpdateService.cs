@@ -47,6 +47,9 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
     private readonly ConcurrentDictionary<string, Lazy<Task<UpdateCheckResult>>> _inflight =
         new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>The repositories that are being updated. One toolkit can be added by two folders.</summary>
+    private readonly ConcurrentDictionary<string, bool> _updating = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>
     /// Creates the service. <paramref name="processRunner"/> is optional and defaults to
     /// the real process launcher, so existing call sites (including DI activation via the
@@ -103,6 +106,13 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             return new UpdateCheckResult(false, null, null, "No git repository found");
         }
 
+        if (_updating.ContainsKey(FolderKey(repoDir)))
+        {
+            // Its unfinished packages are not an update, and a second fetch can make its pull fail.
+            Logger.Information("AI-Toolkit in {Dir} is being updated, not checked", repoDir);
+            return new UpdateCheckResult(false, null, null, "An update is running");
+        }
+
         Logger.Information("Checking AI-Toolkit for updates in {Dir} (installation: {Path})", repoDir, installationPath);
         progress?.Report("Fetching latest changes...");
 
@@ -128,7 +138,7 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
 
         var behindResult = await RunGitAsync(repoDir, $"rev-list --count HEAD..origin/{branch}", progress: null, ct);
         var behindCount = behindResult.Success && int.TryParse(behindResult.Output.Trim(), out var n) ? n : 0;
-        var packagesNeedUpdate = PackagesNeedUpdate(repoDir);
+        var packagesNeedUpdate = await Task.Run(() => PackagesNeedUpdate(repoDir), CancellationToken.None);   // the window checks, too
         var isUpdateAvailable = behindCount > 0 || packagesNeedUpdate;
 
         var summary = behindCount > 0
@@ -169,6 +179,21 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         if (repoDir is null)
             return new UpdateResult(false, null, "No git repository found");
 
+        _updating[FolderKey(repoDir)] = true;
+        try
+        {
+            return await UpdateRepositoryAsync(repoDir, progress, ct);
+        }
+        finally
+        {
+            _updating.TryRemove(FolderKey(repoDir), out _);
+        }
+    }
+
+    private static string FolderKey(string folder) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+
+    private async Task<UpdateResult> UpdateRepositoryAsync(string repoDir, IProgress<string>? progress, CancellationToken ct)
+    {
         // ── Step 1: Pull ──
         progress?.Report("Pulling latest changes from git...");
         Logger.Information("Updating AI-Toolkit at {Path}", repoDir);
@@ -464,13 +489,17 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
                 if (incomplete.Count == 0 || (!hasComplete && !broughtBack.Contains(infos.Key)))
                     continue;
 
-                // With a complete info the folder belongs to that one.
-                var code = Path.Combine(sitePackages.FullName, infos.Key);
-                if (!hasComplete && Directory.Exists(code) && !TryRemove(code, venvDir))
+                if (hasComplete)
+                {
+                    // The folder belongs to the complete one.
+                    foreach (var info in incomplete)
+                        TryRemove(venvDir, [info.FullName]);
                     continue;
+                }
 
-                foreach (var info in incomplete)
-                    TryRemove(info.FullName, venvDir);
+                var code = Path.Combine(sitePackages.FullName, infos.Key);
+                var folders = incomplete.Select(info => info.FullName);
+                TryRemove(venvDir, [.. Directory.Exists(code) ? folders.Prepend(code) : folders]);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -492,23 +521,34 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             .Where(line => !line.TrimStart().StartsWith('#'));
 
     /// <summary>
-    /// Moves the folder out of the packages first: that works as a whole or not at all, so a held file
-    /// leaves nothing half deleted there.
+    /// Removes all of the folders or none. They are moved out of the packages first: that works as a
+    /// whole or not at all, so a held file leaves nothing half deleted there. An info without its code
+    /// would count as installed, and code without its info nobody would remove any more.
     /// </summary>
-    private static bool TryRemove(string folder, string venvDir)
+    private static void TryRemove(string venvDir, IReadOnlyList<string> folders)
     {
         var removed = Path.Combine(venvDir, $"diffusion-nexus-removed-{Guid.NewGuid():N}");
+        var moved = new List<string>();
         try
         {
-            Directory.Move(folder, removed);
+            Directory.CreateDirectory(removed);
+            foreach (var folder in folders)
+            {
+                Directory.Move(folder, Path.Combine(removed, Path.GetFileName(folder)));
+                moved.Add(folder);
+            }
+
+            Logger.Information("Removed {Folders}, left behind by an earlier update", folders);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Logger.Warning(ex, "Could not remove {Folder}", folder);
-            return false;
+            Logger.Warning(ex, "Could not remove {Folders}", folders);
+
+            // When this fails too, the caller logs it and the folder stays where it is now.
+            foreach (var folder in moved)
+                Directory.Move(Path.Combine(removed, Path.GetFileName(folder)), folder);
         }
 
-        Logger.Information("Removed {Folder}, left behind by an earlier update", folder);
         try
         {
             Directory.Delete(removed, recursive: true);
@@ -517,8 +557,6 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         {
             Logger.Warning(ex, "Could not delete {Folder}", removed);
         }
-
-        return true;
     }
 
     /// <summary>
@@ -645,7 +683,7 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
     /// The environment the toolkit itself uses: <c>.venv</c> (made by its run_windows.bat) before
     /// <c>venv</c>, whichever holds a Python first.
     /// </summary>
-    private static string? ResolveVenvDir(string repoDir)
+    public static string? ResolveVenvDir(string repoDir)
         => new[] { ".venv", "venv" }
             .Select(name => Path.Combine(repoDir, name))
             .FirstOrDefault(dir => File.Exists(VenvPython(dir)));

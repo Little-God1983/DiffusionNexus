@@ -427,7 +427,7 @@ public partial class InstallerManagerViewModel : ViewModelBase
     public async Task<bool> MayLaunchAsync(int packageId)
     {
         if (FindCard(packageId) is not { } card
-            || _runningUpdates.FirstOrDefault(u => u.Concerns(card)) is not { } running)
+            || _runningUpdates.FirstOrDefault(u => u.IsSameInstallation(card)) is not { } running)
             return true;
 
         await ShowWaitForUpdateAsync("Cannot Launch", running);
@@ -462,6 +462,8 @@ public partial class InstallerManagerViewModel : ViewModelBase
 
     private async Task OnRestartRequestedAsync(InstallerPackageCardViewModel card)
     {
+        if (!await MayLaunchAsync(card.Id)) return;
+
         card.ConsoleLines.Clear();
         card.DetectedWebUrl = null;
         await _processManager.RestartAsync(card.Id);
@@ -1963,6 +1965,13 @@ public partial class InstallerManagerViewModel : ViewModelBase
             other.Id == Card.Id
             || FolderPathMatch.Contains(Folder, other.InstallationPath)
             || FolderPathMatch.Contains(other.InstallationPath, Folder);
+
+        /// <summary>
+        /// Whether the other one starts from the files this update changes. Another app in a folder
+        /// around or inside it does not: it has an environment of its own.
+        /// </summary>
+        public bool IsSameInstallation(InstallerPackageCardViewModel other) =>
+            Concerns(other) && (other.Type == Card.Type || FolderPathMatch.AreSame(Folder, other.InstallationPath));
     }
 
     // A card made while its package is updated shows that update from now on, and its end.
@@ -2006,7 +2015,7 @@ public partial class InstallerManagerViewModel : ViewModelBase
         // Auto-stop the running instance before updating, also one that was started from another entry
         // of the same installation: it holds the same files.
         var runningCards = InstallerCards
-            .Where(c => c.Id != update.Card.Id && c.Type == update.Card.Type && !c.IsEngine && update.Concerns(c))
+            .Where(c => c.Id != update.Card.Id && !c.IsEngine && update.IsSameInstallation(c))
             .Prepend(update.Card)
             .Where(c => c.IsRunning)
             .ToList();

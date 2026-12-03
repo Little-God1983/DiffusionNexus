@@ -154,8 +154,9 @@ public sealed class InstallerUpdateGuardTests
         await card.DeleteFromDiskCommand.ExecuteAsync(null);
 
         (await vm.MayLaunchAsync(id)).Should().BeFalse("the console asks here before it starts one");
+        await card.RestartCommand.ExecuteAsync(null);
 
-        _dialogs.Verify(d => d.ShowMessageAsync("Cannot Launch", It.Is<string>(m => m.Contains("Toolkit 1"))), Times.Exactly(2));
+        _dialogs.Verify(d => d.ShowMessageAsync("Cannot Launch", It.Is<string>(m => m.Contains("Toolkit 1"))), Times.Exactly(3));
         _dialogs.Verify(d => d.ShowMessageAsync("Cannot Delete", It.Is<string>(m => m.Contains("Toolkit 1"))), Times.Once());
         _dialogs.Verify(d => d.ShowConfirmAsync(It.IsAny<string>(), It.IsAny<string>()), Times.Never());
 
@@ -164,6 +165,23 @@ public sealed class InstallerUpdateGuardTests
         await card.LaunchCommand.ExecuteAsync(null);
         _dialogs.Verify(d => d.ShowMessageAsync("No Executable", It.IsAny<string>()), Times.Once(), "the folder is free again");
         (await vm.MayLaunchAsync(id)).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(Folder + @"\ComfyUI", true)]
+    [InlineData(Folder, false)]   // the same folder, added as something else
+    public async Task Another_app_inside_the_folder_can_be_started_meanwhile(string path, bool expected)
+    {
+        // The toolkit can be added by a folder that holds other apps as well, with environments of their own.
+        var other = Row(2, path);
+        other.Type = InstallerType.ComfyUI;
+        var vm = await LoadedVm(Row(1, Folder), other);
+        var first = vm.UpdatePackageByIdAsync(1);
+
+        (await vm.MayLaunchAsync(2)).Should().Be(expected);
+
+        _first.SetResult(new UpdateResult(true, null, "done"));
+        await first;
     }
 
     [Fact]

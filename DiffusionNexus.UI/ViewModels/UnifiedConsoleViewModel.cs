@@ -671,6 +671,8 @@ public partial class UnifiedConsoleViewModel : ViewModelBase, IDisposable
             if (_engineControl is not null) _ = _engineControl.RestartAsync();
             return;
         }
+
+        if (_mayLaunchFunc is not null && !await _mayLaunchFunc(tab.PackageId)) return;
         await _processManager.RestartAsync(tab.PackageId);
     }
 
