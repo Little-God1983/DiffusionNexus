@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using DiffusionNexus.Domain.Enums;
 using DiffusionNexus.Domain.Services;
@@ -10,7 +11,7 @@ namespace DiffusionNexus.Service.Services;
 /// Update service for AI-Toolkit installations: pull the repo, install what the
 /// requirements.txt of the pulled version asks for, then check that the installed
 /// packages fit together. The requirements alone decide the versions, so nothing is
-/// upgraded beside them (issue #689). Prefers the toolkit's own <c>uv</c> when available
+/// upgraded beside them (issue #689). Python headers that the installer left out are put in place. Prefers the toolkit's own <c>uv</c> when available
 /// and falls back to <c>pip</c> otherwise. Until the requirements are installed, the packages
 /// count as an available update, so an update that stopped halfway can be repeated.
 /// </summary>
@@ -30,6 +31,8 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
     internal const string PackagesPendingMarker = "diffusion-nexus-packages-pending.txt";
 
     private const string DistInfo = ".dist-info";
+
+    private const string PythonHeader = "Python.h";
 
     private readonly IProcessRunner _processRunner;
 
@@ -193,6 +196,9 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
             return PackagesNotUpdated(hash, $"{venvDir} has no pip, and uv was not found either");
         }
 
+        // Before the requirements: a package that has to be built needs the headers too.
+        var headersProblem = await AddMissingPythonHeadersAsync(repoDir, venvDir, progress, ct);
+
         var requirementsPath = Path.Combine(repoDir, "requirements.txt");
         if (File.Exists(requirementsPath))
         {
@@ -243,7 +249,75 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         progress?.Report($"Update complete. Version: {hash ?? "unknown"}");
 
         return new UpdateResult(true, hash,
-            hasChanges ? "Update completed successfully" : "Already up to date, packages in order");
+            (hasChanges ? "Update completed successfully" : "Already up to date, packages in order")
+            + (headersProblem is null ? "" : Environment.NewLine + headersProblem));
+    }
+
+    /// <summary>
+    /// An environment that the installer made from its embedded Python looks for Python.h in its own
+    /// folder, where nothing put it. Triton then compiles nothing, and training Moss Image with
+    /// "8bit convrot" stops before the first step. Copies the headers of the Python the environment was
+    /// made from. Does nothing when they are there, or when they would lie outside the environment, as
+    /// for every normal one. Returns what went wrong with the copy, which must not fail the update.
+    /// </summary>
+    private async Task<string?> AddMissingPythonHeadersAsync(
+        string repoDir, string venvDir, IProgress<string>? progress, CancellationToken ct)
+    {
+        // As JSON, so that a folder name with special letters survives the console's code page.
+        var answer = await RunIsolatedAsync(VenvPython(venvDir),
+            "-c \"import json,sysconfig;print(json.dumps(sysconfig.get_paths()['include']))\"",
+            repoDir, progress: null, null, ct, venvDir);
+        try
+        {
+            if (!answer.Success || JsonSerializer.Deserialize<string>(answer.Output) is not { } include)
+                return null;
+
+            var target = Path.GetFullPath(include);
+            if (!target.StartsWith(Path.GetFullPath(venvDir) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                || File.Exists(Path.Combine(target, PythonHeader)))
+                return null;
+
+            var home = File.ReadLines(Path.Combine(venvDir, "pyvenv.cfg"))
+                .Select(line => line.Split('=', 2, StringSplitOptions.TrimEntries))
+                .FirstOrDefault(parts => parts is ["home", _])?[1];
+            if (home is null || !File.Exists(Path.Combine(home, "include", PythonHeader)))
+            {
+                Logger.Information("No Python headers for {Dir} in {Home}", venvDir, home);
+                return null;
+            }
+
+            progress?.Report("Adding the missing Python headers...");
+            CopyHeaders(Path.Combine(home, "include"), target);
+            Logger.Information("Copied the Python headers of {Home} to {Target}", home, target);
+            return null;
+        }
+        catch (JsonException ex)
+        {
+            Logger.Warning(ex, "{Dir} does not say where it looks for the Python headers", venvDir);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning(ex, "Could not copy the Python headers to {Dir}", venvDir);
+            var problem = "The missing Python headers could not be added, so training Moss Image with \"8bit convrot\" may not start: "
+                + ex.Message;
+            progress?.Report(problem);
+            return problem;
+        }
+    }
+
+    /// <summary>Copies Python.h last: it stands for all of them, so a copy that stopped halfway is done again.</summary>
+    private static void CopyHeaders(string source, string target)
+    {
+        var files = Directory.GetFiles(source, "*", SearchOption.AllDirectories)
+            .Select(file => Path.GetRelativePath(source, file))
+            .OrderBy(file => file.Equals(PythonHeader, StringComparison.OrdinalIgnoreCase));
+        foreach (var file in files)
+        {
+            var copy = Path.Combine(target, file);
+            Directory.CreateDirectory(Path.GetDirectoryName(copy)!);
+            File.Copy(Path.Combine(source, file), copy, overwrite: true);
+        }
     }
 
     /// <summary>

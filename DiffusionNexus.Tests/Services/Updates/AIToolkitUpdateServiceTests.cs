@@ -1,3 +1,4 @@
+using DiffusionNexus.Domain.Services;
 using DiffusionNexus.Service.Services;
 using FluentAssertions;
 
@@ -519,6 +520,123 @@ public class AIToolkitUpdateServiceTests : IDisposable
         if (withUv)
             File.WriteAllText(Path.Combine(scripts, "uv.exe"), string.Empty);
         File.WriteAllText(Path.Combine(_root, "requirements.txt"), "torch");
+    }
+
+    // ── Python headers (DiffusionNexus.Installer.SDK issue 92) ──
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]   // an earlier copy stopped halfway
+    public async Task WhenTheEnvironmentHasNoPythonHeadersThenTheUpdatePutsThoseOfItsPythonThere(bool halfThere)
+    {
+        CreateToolkit(withUv: true);
+        var include = Path.Combine(_root, "venv", "Scripts", "Include");
+        CreateBasePython(withHeaders: true);
+        if (halfThere)
+        {
+            Directory.CreateDirectory(include);
+            File.WriteAllText(Path.Combine(include, "abstract.h"), "hal");
+        }
+        bool? thereAtInstall = null;
+        var answer = AnsweringInclude(include);
+        var runner = new RecordingProcessRunner(responder: (exe, args, dir) =>
+        {
+            if (args.Contains("pip install"))
+                thereAtInstall = File.Exists(Path.Combine(include, "Python.h"));
+            return answer(exe, args, dir);
+        });
+
+        var result = await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        result.Should().Be(new UpdateResult(true, "bbbbbbb", "Update completed successfully"));
+        thereAtInstall.Should().BeTrue("a package that has to be built needs them too");
+        File.ReadAllText(Path.Combine(include, "Python.h")).Should().Be("python");
+        File.ReadAllText(Path.Combine(include, "abstract.h")).Should().Be("abstract");
+        File.ReadAllText(Path.Combine(include, "cpython", "code.h")).Should().Be("code");
+    }
+
+    [Fact]
+    public async Task WhenTheEnvironmentHasItsPythonHeadersThenTheyStayAsTheyAre()
+    {
+        CreateToolkit(withUv: true);
+        CreateBasePython(withHeaders: true);
+        var include = Path.Combine(_root, "venv", "Scripts", "Include");
+        Directory.CreateDirectory(include);
+        File.WriteAllText(Path.Combine(include, "Python.h"), "its own");
+
+        await new AIToolkitUpdateService(new RecordingProcessRunner(responder: AnsweringInclude(include))).UpdateAsync(_root);
+
+        Directory.GetFileSystemEntries(include).Should().ContainSingle();
+        File.ReadAllText(Path.Combine(include, "Python.h")).Should().Be("its own");
+    }
+
+    [Theory]
+    [InlineData("../elsewhere/Include", true)]   // a normal environment looks in the folder of its Python
+    [InlineData("venv/Scripts/Include", false)]
+    public async Task WhenTheHeadersAreNotTheEnvironmentsOrThereAreNoneThenNothingIsCopied(string include, bool pythonHasHeaders)
+    {
+        CreateToolkit(withUv: true);
+        CreateBasePython(pythonHasHeaders);
+        include = Path.GetFullPath(Path.Combine(_root, include));
+
+        var result = await new AIToolkitUpdateService(
+            new RecordingProcessRunner(responder: AnsweringInclude(include))).UpdateAsync(_root);
+
+        result.Message.Should().Be("Update completed successfully");
+        Directory.Exists(include).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task WhenTheHeadersCannotBeCopiedThenTheUpdateIsAGoodOneAndSaysSo()
+    {
+        CreateToolkit(withUv: true);
+        var include = Path.Combine(_root, "venv", "Scripts", "Include");
+        var headers = CreateBasePython(withHeaders: true);
+        using var held = File.Open(Path.Combine(headers, "abstract.h"), FileMode.Open, FileAccess.Read, FileShare.None);
+
+        var result = await new AIToolkitUpdateService(
+            new RecordingProcessRunner(responder: AnsweringInclude(include))).UpdateAsync(_root);
+
+        result.Success.Should().BeTrue();
+        result.Message.Should().StartWith("Update completed successfully").And.Contain("Python headers");
+        File.Exists(Path.Combine(include, "Python.h")).Should().BeFalse("the next update has to try again");
+    }
+
+    [Fact]
+    public async Task WhenOnlyThePythonHeadersAreMissingThenNoUpdateIsAvailable()
+    {
+        CreateToolkit(withUv: true);
+        CreateBasePython(withHeaders: true);
+
+        (await new AIToolkitUpdateService(new RecordingProcessRunner(responder: NoChangesResponder()))
+            .CheckForUpdatesAsync(_root)).IsUpdateAvailable.Should().BeFalse();
+    }
+
+    /// <summary>The Python the environment was made from. Returns its headers folder.</summary>
+    private string CreateBasePython(bool withHeaders)
+    {
+        var home = Path.Combine(_root, "python_embeded");
+        var headers = Path.Combine(home, "include");
+        Directory.CreateDirectory(home);
+        File.WriteAllText(Path.Combine(_root, "venv", "pyvenv.cfg"), $"home = {home}\nversion_info = 3.12.10.final.0\n");
+        if (withHeaders)
+        {
+            Directory.CreateDirectory(Path.Combine(headers, "cpython"));
+            File.WriteAllText(Path.Combine(headers, "Python.h"), "python");
+            File.WriteAllText(Path.Combine(headers, "abstract.h"), "abstract");
+            File.WriteAllText(Path.Combine(headers, "cpython", "code.h"), "code");
+        }
+
+        return headers;
+    }
+
+    /// <summary>An update with new commits, whose Python says that it looks for its headers in <paramref name="include"/>.</summary>
+    private static Func<string, string, string, ProcessResult> AnsweringInclude(string include)
+    {
+        var head = HeadChangesResponder();
+        return (exe, args, dir) => args.Contains("sysconfig")
+            ? new ProcessResult(0, System.Text.Json.JsonSerializer.Serialize(include) + "\r\n", string.Empty)
+            : head(exe, args, dir);
     }
 
     private string InstallDistInfo(string nameAndVersion, bool withRecord)
