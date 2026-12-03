@@ -1956,26 +1956,29 @@ public partial class InstallerManagerViewModel : ViewModelBase
             {
                 maintenance.Dispose();
             }
+
             if (result.Success)
-            {
                 card.IsUpdateAvailable = false;
 
-                // Persist new version
-                if (result.NewHash is not null)
+            // Persist the new version, also when the update failed after the code had moved (#689).
+            if (result.NewHash is not null)
+            {
+                var entity = await _unitOfWork.InstallerPackages.GetByIdAsync(card.Id);
+                if (entity is not null)
                 {
-                    var entity = await _unitOfWork.InstallerPackages.GetByIdAsync(card.Id);
-                    if (entity is not null)
-                    {
-                        entity.Version = result.NewHash;
+                    entity.Version = result.NewHash;
+                    if (result.Success)
                         entity.IsUpdateAvailable = false;
-                        await _unitOfWork.SaveChangesAsync();
+                    await _unitOfWork.SaveChangesAsync();
 
-                        // Update the card's version display
-                        var branch = string.IsNullOrWhiteSpace(entity.Branch) ? null : entity.Branch;
-                        card.VersionDisplay = branch is not null ? $"{branch}@{result.NewHash}" : result.NewHash;
-                    }
+                    // Update the card's version display
+                    var branch = string.IsNullOrWhiteSpace(entity.Branch) ? null : entity.Branch;
+                    card.VersionDisplay = branch is not null ? $"{branch}@{result.NewHash}" : result.NewHash;
                 }
+            }
 
+            if (result.Success)
+            {
                 _unifiedLogger.Info(LogCategory.Installation, card.Name,
                     $"Update complete: {result.Message}");
 

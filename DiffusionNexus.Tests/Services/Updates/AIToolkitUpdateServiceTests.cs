@@ -72,13 +72,13 @@ public class AIToolkitUpdateServiceTests : IDisposable
 
         var pull = runner.IndexOf(i =>
             i.Arguments == "pull --ff-only origin main" && i.WorkingDirectory == _root);
-        var uninstall = runner.IndexOf(i => i.Arguments.Contains("pip uninstall diffusers"));
+        var uninstall = runner.IndexOf(i => i.Arguments.Contains("pip uninstall"));
         var install = runner.IndexOf(i => i.Arguments.Contains("pip install"));
         var check = runner.IndexOf(i => i.Arguments.EndsWith("pip check"));
 
         pull.Should().BeGreaterThanOrEqualTo(0);
-        uninstall.Should().BeGreaterThan(pull, "diffusers is uninstalled after the pull");
-        install.Should().BeGreaterThan(uninstall, "the requirements bring diffusers back");
+        uninstall.Should().BeGreaterThan(pull);
+        install.Should().BeGreaterThan(uninstall, "the requirements bring back what they need");
         check.Should().BeGreaterThan(install, "what was installed is checked at the end");
 
         // Issue #689: a separate "transformers -U" lifted packages the requirements do not name
@@ -88,21 +88,191 @@ public class AIToolkitUpdateServiceTests : IDisposable
             .Which.Arguments.Should().EndWith($"-r \"{Path.Combine(_root, "requirements.txt")}\"");
     }
 
+    // uv swaps a changed git commit by itself and changes nothing when it cannot resolve; pip keeps
+    // the old commit while the version number stays the same. Other packages of a newer transformers
+    // (httpx2 ...) stay: a package the user added may need them.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task WhenAnEarlierUpdateLeftPackagesOfANewerTransformersThenTheyAreRemovedBeforeTheRequirements(bool withUv)
+    [InlineData(true, "pip uninstall kernels")]
+    [InlineData(false, "-u -m pip uninstall diffusers kernels -y")]
+    public async Task WhenPackagesAreUpdatedThenOnlyWhatTheRequirementsWouldLeaveWrongIsUninstalled(bool withUv, string expected)
     {
         CreateToolkit(withUv);
         var runner = new RecordingProcessRunner(responder: HeadChangesResponder());
 
         await new AIToolkitUpdateService(runner).UpdateAsync(_root);
 
-        var uninstall = runner.IndexOf(i => i.Arguments.Contains("pip uninstall"));
-        runner.Invocations[uninstall].Arguments.Split(' ')
-            .Should().Contain(["diffusers", "kernels", "httpx2", "httpcore2", "truststore"]);
-        runner.IndexOf(i => i.Arguments.Contains("pip install")).Should().BeGreaterThan(uninstall,
-            "a version that does need one of them gets it back from the requirements");
+        runner.Invocations.Where(i => i.Arguments.Contains("pip uninstall"))
+            .Should().ContainSingle().Which.Arguments.Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task WhenTheLeftoverCannotBeRemovedThenTheUpdateIsNotASuccess()
+    {
+        CreateToolkit(withUv: true);
+        var runner = new RecordingProcessRunner(responder: FailingAt("pip uninstall", "Access is denied"));
+
+        var result = await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        result.Success.Should().BeFalse();
+        result.Message.Should().Contain("Access is denied");
+    }
+
+    // ── Packages that are not finished stay an available update ──
+
+    [Theory]
+    [InlineData("pip uninstall")]
+    [InlineData("pip install")]
+    [InlineData("pip check")]
+    public async Task WhenThePackagesFailThenTheUpdateStaysAvailableUntilOneSucceeds(string failingStep)
+    {
+        CreateToolkit(withUv: true);
+
+        (await new AIToolkitUpdateService(new RecordingProcessRunner(responder: FailingAt(failingStep, "broken")))
+            .UpdateAsync(_root)).Success.Should().BeFalse();
+
+        // A new service each time: the app was restarted in between. No commit is behind any more.
+        var upToDate = new RecordingProcessRunner(responder: NoChangesResponder());
+        var afterFailure = await new AIToolkitUpdateService(upToDate).CheckForUpdatesAsync(_root);
+        afterFailure.IsUpdateAvailable.Should().BeTrue();
+        afterFailure.Summary.Should().Be("The Python packages need an update");
+
+        (await new AIToolkitUpdateService(upToDate).UpdateAsync(_root)).Success.Should().BeTrue();
+        var afterSuccess = await new AIToolkitUpdateService(upToDate).CheckForUpdatesAsync(_root);
+        afterSuccess.IsUpdateAvailable.Should().BeFalse();
+        afterSuccess.Summary.Should().Be("Up to date");
+    }
+
+    [Fact]
+    public async Task WhenTheAppIsClosedDuringThePackagesThenTheNextStartKnows()
+    {
+        CreateToolkit(withUv: true);
+        var marker = Path.Combine(_root, "venv", AIToolkitUpdateService.PackagesPendingMarker);
+        var head = HeadChangesResponder();
+        var seen = new List<bool>();
+        var runner = new RecordingProcessRunner(responder: (exe, args, dir) =>
+        {
+            if (args.Contains("pip uninstall") || args.Contains("pip install"))
+                seen.Add(File.Exists(marker));
+            return head(exe, args, dir);
+        });
+
+        await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        seen.Should().Equal(true, true);
+        File.Exists(marker).Should().BeFalse("the packages passed the check");
+    }
+
+    // The bounds are the ones transformers 5.5.3 and 4.57.3 name in their METADATA.
+    [Theory]
+    [InlineData("<0.13,>=0.12.0", "0.19.1", true)]
+    [InlineData("<0.13,>=0.12.0", "0.13.0", true)]
+    [InlineData("<0.13,>=0.12.0", "0.12.3", false)]
+    [InlineData("<=0.9,>=0.6.1", "0.10.0", true)]
+    [InlineData("<=0.9,>=0.6.1", "0.9.0", false)]
+    [InlineData("<0.13,>=0.12.0", null, false)]
+    [InlineData(">=0.12.0", "0.19.1", false)]
+    public async Task WhenAnEarlierUpdateLeftAKernelsThatTransformersRulesOutThenAnUpdateIsAvailable(
+        string bound, string? kernels, bool expected)
+    {
+        CreateToolkit(withUv: true);
+        InstallTransformersAndKernels(bound, kernels);
+
+        var check = await new AIToolkitUpdateService(new RecordingProcessRunner(responder: NoChangesResponder()))
+            .CheckForUpdatesAsync(_root);
+
+        check.IsUpdateAvailable.Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task WhenAForkHasNoRequirementsFileThenItsKernelsAreNotReported()
+    {
+        CreateToolkit(withUv: true);
+        InstallTransformersAndKernels("<0.13,>=0.12.0", "0.19.1");
+        File.Delete(Path.Combine(_root, "requirements.txt"));
+
+        var check = await new AIToolkitUpdateService(new RecordingProcessRunner(responder: NoChangesResponder()))
+            .CheckForUpdatesAsync(_root);
+
+        check.IsUpdateAvailable.Should().BeFalse("its update would not touch them");
+    }
+
+    // ── Which environment, and with which tool ──
+
+    [Theory]
+    [InlineData(true, ".venv")]
+    [InlineData(false, "venv")]
+    public async Task WhenThereAreTwoEnvironmentsThenTheOneTheToolkitUsesIsUpdated(bool dotVenvHasPython, string expected)
+    {
+        CreateToolkit(withUv: false);
+        var scripts = Path.Combine(_root, ".venv", "Scripts");
+        Directory.CreateDirectory(scripts);
+        if (dotVenvHasPython)
+            File.WriteAllText(Path.Combine(scripts, "python.exe"), string.Empty);
+        var runner = new RecordingProcessRunner(responder: HeadChangesResponder());
+
+        (await new AIToolkitUpdateService(runner).UpdateAsync(_root)).Success.Should().BeTrue();
+
+        var install = runner.Invocations.Single(i => i.Arguments.Contains("pip install"));
+        install.FileName.Should().Be(Path.Combine(_root, expected, "Scripts", "python.exe"));
+        install.Environment!["VIRTUAL_ENV"].Should().Be(Path.Combine(_root, expected));
+    }
+
+    [Fact]
+    public async Task WhenTheManagerOfTheToolkitBroughtItsOwnUvThenThatIsUsed()
+    {
+        CreateToolkit(withUv: false, venv: ".venv");
+        Directory.CreateDirectory(Path.Combine(_root, ".uv"));
+        var uv = Path.Combine(_root, ".uv", "uv.exe");
+        File.WriteAllText(uv, string.Empty);
+        var runner = new RecordingProcessRunner(responder: HeadChangesResponder());
+
+        (await new AIToolkitUpdateService(runner).UpdateAsync(_root)).Success.Should().BeTrue();
+
+        var install = runner.Invocations.Single(i => i.Arguments.Contains("pip install"));
+        install.FileName.Should().Be(uv);
+        install.Environment!["VIRTUAL_ENV"].Should().Be(Path.Combine(_root, ".venv"));
+    }
+
+    [Fact]
+    public async Task WhenTheEnvironmentHasNoPipThenTheUvOfThePcIsUsed()
+    {
+        CreateToolkit(withUv: false, venv: ".venv");
+        var runner = new RecordingProcessRunner(responder: FailingAt("-m pip", "No module named pip"));
+
+        (await new AIToolkitUpdateService(runner).UpdateAsync(_root)).Success.Should().BeTrue();
+
+        runner.Invocations.Single(i => i.Arguments.Contains("pip install")).FileName.Should().Be("uv");
+    }
+
+    [Fact]
+    public async Task WhenThereIsNeitherPipNorUvThenTheResultSaysThatThePackagesWereNotUpdated()
+    {
+        CreateToolkit(withUv: false, venv: ".venv");
+        var head = HeadChangesResponder();
+        var runner = new RecordingProcessRunner(responder: (exe, args, dir) => args.Contains("-m pip") || exe == "uv"
+            ? new ProcessResult(1, string.Empty, "not found")
+            : head(exe, args, dir));
+
+        var result = await new AIToolkitUpdateService(runner).UpdateAsync(_root);
+
+        result.Success.Should().BeFalse();
+        result.NewHash.Should().Be("bbbbbbb");
+        result.Message.Should().Contain("packages were not updated").And.Contain("uv");
+        runner.IndexOf(i => i.Arguments.Contains("pip install")).Should().Be(-1);
+    }
+
+    [Fact]
+    public async Task WhenThereIsNoEnvironmentAtAllThenTheResultSaysThatThePackagesWereNotUpdated()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, ".git"));
+        File.WriteAllText(Path.Combine(_root, "requirements.txt"), "torch");
+
+        var result = await new AIToolkitUpdateService(new RecordingProcessRunner(responder: HeadChangesResponder()))
+            .UpdateAsync(_root);
+
+        result.Success.Should().BeFalse();
+        result.NewHash.Should().Be("bbbbbbb");
+        result.Message.Should().Contain("packages were not updated").And.Contain(".venv");
     }
 
     [Fact]
@@ -116,7 +286,7 @@ public class AIToolkitUpdateServiceTests : IDisposable
         var result = await new AIToolkitUpdateService(runner).UpdateAsync(_root);
 
         result.Success.Should().BeTrue();
-        result.Message.Should().Be("Already up to date, packages checked");
+        result.Message.Should().Be("Already up to date, packages in order");
         runner.IndexOf(i => i.Arguments.Contains("pip uninstall") && i.Arguments.Contains("kernels"))
             .Should().BeGreaterThanOrEqualTo(0);
         runner.IndexOf(i => i.Arguments.Contains("pip install -r")).Should().BeGreaterThanOrEqualTo(0);
@@ -227,15 +397,35 @@ public class AIToolkitUpdateServiceTests : IDisposable
     }
 
     /// <summary>A git clone with a requirements.txt and a venv, with or without uv in it.</summary>
-    private void CreateToolkit(bool withUv)
+    private void CreateToolkit(bool withUv, string venv = "venv")
     {
         Directory.CreateDirectory(Path.Combine(_root, ".git"));
-        var scripts = Path.Combine(_root, "venv", "Scripts");
+        var scripts = Path.Combine(_root, venv, "Scripts");
         Directory.CreateDirectory(scripts);
         File.WriteAllText(Path.Combine(scripts, "python.exe"), string.Empty);
         if (withUv)
             File.WriteAllText(Path.Combine(scripts, "uv.exe"), string.Empty);
         File.WriteAllText(Path.Combine(_root, "requirements.txt"), "torch");
+    }
+
+    private void InstallTransformersAndKernels(string kernelsBound, string? kernelsVersion)
+    {
+        var sitePackages = Path.Combine(_root, "venv", "Lib", "site-packages");
+        var transformers = Path.Combine(sitePackages, "transformers-5.5.3.dist-info");
+        Directory.CreateDirectory(transformers);
+        File.WriteAllText(Path.Combine(transformers, "METADATA"),
+            $"Name: transformers\nRequires-Dist: tqdm>=4.27\nRequires-Dist: kernels{kernelsBound}; extra == \"kernels\"\n");
+        if (kernelsVersion is not null)
+            Directory.CreateDirectory(Path.Combine(sitePackages, $"kernels-{kernelsVersion}.dist-info"));
+    }
+
+    /// <summary>Responder for a pull with new commits after which one step fails.</summary>
+    private static Func<string, string, string, ProcessResult> FailingAt(string step, string error)
+    {
+        var head = HeadChangesResponder();
+        return (exe, args, dir) => args.Contains(step)
+            ? new ProcessResult(1, string.Empty, error)
+            : head(exe, args, dir);
     }
 
     /// <summary>Responder for a clone that is already at the newest commit.</summary>

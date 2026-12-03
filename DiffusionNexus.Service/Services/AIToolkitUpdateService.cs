@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.RegularExpressions;
 using DiffusionNexus.Domain.Enums;
 using DiffusionNexus.Domain.Services;
 using Serilog;
@@ -9,21 +10,24 @@ namespace DiffusionNexus.Service.Services;
 /// Update service for AI-Toolkit installations: pull the repo, install what the
 /// requirements.txt of the pulled version asks for, then check that the installed
 /// packages fit together. The requirements alone decide the versions, so nothing is
-/// upgraded beside them (issue #689). Prefers <c>uv</c> from the venv when available
-/// and falls back to <c>pip</c> otherwise.
+/// upgraded beside them (issue #689). Prefers the toolkit's own <c>uv</c> when available
+/// and falls back to <c>pip</c> otherwise. Until the check passed, the packages count as an
+/// available update, so a failed update can be repeated.
 /// </summary>
 public sealed class AIToolkitUpdateService : IInstallerUpdateService
 {
     private static readonly ILogger Logger = Log.ForContext<AIToolkitUpdateService>();
 
     /// <summary>
-    /// Uninstalled before the requirements are installed, which bring back those they need.
-    /// <c>diffusers</c> is pinned to a git commit, and pip keeps the old commit while the version
-    /// number stays the same. The others came with a newer transformers: updates up to issue #689
-    /// upgraded it first and the requirements then took it back, without them. <c>kernels</c>
-    /// keeps the older transformers from loading, <c>httpx2</c> and the packages it needs are unused.
+    /// Updates up to issue #689 upgraded transformers first. The requirements then took it back, but
+    /// left this package in a version that keeps the older transformers from loading. Uninstalled
+    /// before the requirements are installed, which bring it back if they need it. Other packages of
+    /// the newer transformers do no harm, and a package the user added may need them.
     /// </summary>
-    private const string PackagesToUninstall = "diffusers kernels httpx2 httpcore2 truststore";
+    private const string LeftoverPackage = "kernels";
+
+    /// <summary>Lies in the environment from before its packages are touched until they passed the check.</summary>
+    internal const string PackagesPendingMarker = "diffusion-nexus-packages-pending.txt";
 
     private readonly IProcessRunner _processRunner;
 
@@ -115,11 +119,14 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
 
         var behindResult = await RunGitAsync(repoDir, $"rev-list --count HEAD..origin/{branch}", progress: null, ct);
         var behindCount = behindResult.Success && int.TryParse(behindResult.Output.Trim(), out var n) ? n : 0;
-        var isUpdateAvailable = behindCount > 0;
+        var packagesNeedUpdate = PackagesNeedUpdate(repoDir);
+        var isUpdateAvailable = behindCount > 0 || packagesNeedUpdate;
 
-        var summary = isUpdateAvailable
+        var summary = behindCount > 0
             ? $"{behindCount} commit{(behindCount == 1 ? "" : "s")} behind origin/{branch}"
-            : "Up to date";
+            : packagesNeedUpdate
+                ? "The Python packages need an update"
+                : "Up to date";
 
         Logger.Information("AI-Toolkit update check for {Dir}: {Summary}", repoDir, summary);
         progress?.Report(summary);
@@ -161,55 +168,47 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         // ── Step 2: Bring the Python packages to what the pulled version asks for ──
         // Also without new commits: an earlier update may have left the packages broken or have
         // failed between the pull and the packages.
-        var venvDir = Path.Combine(repoDir, "venv");
-        if (!hasChanges && !Directory.Exists(venvDir))
+        var venvDir = ResolveVenvDir(repoDir);
+        if (venvDir is null)
         {
-            progress?.Report("Already up to date.");
-            return new UpdateResult(true, hash, "Already up to date");
+            if (!hasChanges)
+            {
+                progress?.Report("Already up to date.");
+                return new UpdateResult(true, hash, "Already up to date");
+            }
+
+            Logger.Warning("No Python environment in {Path}", repoDir);
+            return PackagesNotUpdated(hash, $"no Python environment (.venv or venv) was found in {repoDir}");
         }
 
-        if (!Directory.Exists(venvDir))
-        {
-            progress?.Report($"venv not found at {venvDir} — skipping package reinstall.");
-            Logger.Warning("AI-Toolkit venv not found at {Path}", venvDir);
-            return new UpdateResult(true, hash, "Update pulled, but venv missing — packages not reinstalled");
-        }
+        // From here on the packages count as unfinished, also after a crash or a restart.
+        SetPackagesPending(venvDir, pending: true);
 
-        var pythonExe = ResolveVenvPythonExecutable(venvDir);
-        if (pythonExe is null)
+        var tool = await ResolvePackageToolAsync(repoDir, venvDir, ct);
+        if (tool is null)
         {
-            progress?.Report("venv Python not found — skipping package reinstall.");
-            return new UpdateResult(true, hash, "Update pulled, but venv Python missing");
+            Logger.Warning("Neither uv nor pip for {Path}", venvDir);
+            return PackagesNotUpdated(hash, $"{venvDir} has no pip, and uv was not found either");
         }
-
-        // Prefer the venv-local uv (matches update.bat); fall back to pip when uv is absent.
-        var uvExe = ResolveVenvUvExecutable(venvDir);
 
         var requirementsPath = Path.Combine(repoDir, "requirements.txt");
         if (File.Exists(requirementsPath))
         {
-            // 2a — uninstall what the requirements install would leave in the wrong version
-            progress?.Report("Uninstalling diffusers and leftovers of earlier updates...");
-            var uninstallSuccess = false;
-            if (uvExe is not null)
-            {
-                var uvUninstall = await RunIsolatedAsync(uvExe, $"pip uninstall {PackagesToUninstall}", repoDir, progress, "uv", ct, venvDir);
-                uninstallSuccess = uvUninstall.Success;
-                if (!uninstallSuccess)
-                    progress?.Report("uv pip uninstall failed, falling back to pip...");
-            }
-            if (!uninstallSuccess)
-            {
-                // -y suppresses the interactive confirmation prompt that pip uninstall asks for.
-                await RunIsolatedAsync(pythonExe, $"-u -m pip uninstall {PackagesToUninstall} -y", repoDir, progress, "pip", ct, venvDir);
-            }
+            // 2a — uninstall what the requirements install would leave in the wrong version.
+            // uv swaps a changed git commit by itself; pip keeps the old commit of diffusers while
+            // the version number stays the same.
+            progress?.Report("Removing leftovers of earlier updates...");
+            var uninstallResult = await RunPackageToolAsync(tool,
+                tool.IsUv ? $"uninstall {LeftoverPackage}" : $"uninstall diffusers {LeftoverPackage} -y",
+                repoDir, venvDir, progress, ct);
+            if (!uninstallResult.Success)
+                return PackagesNotUpdated(hash, $"old packages could not be removed: {uninstallResult.Output}");
 
             // 2b — requirements.txt
             progress?.Report("Installing requirements...");
-            var reqResult = await RunUvOrPipAsync(
-                uvExe, pythonExe, repoDir, venvDir, progress, ct,
-                uvArgs: $"pip install -r \"{requirementsPath}\"",
-                pipArgs: $"-u -m pip install --progress-bar off -r \"{requirementsPath}\"");
+            var reqResult = await RunPackageToolAsync(tool,
+                $"install {(tool.IsUv ? "" : "--progress-bar off ")}-r \"{requirementsPath}\"",
+                repoDir, venvDir, progress, ct);
             if (!reqResult.Success)
                 return new UpdateResult(false, hash, $"requirements install failed: {reqResult.Output}");
         }
@@ -220,10 +219,7 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
 
         // 2c — do the packages fit together?
         progress?.Report("Checking that the packages fit together...");
-        var checkResult = await RunUvOrPipAsync(
-            uvExe, pythonExe, repoDir, venvDir, progress, ct,
-            uvArgs: "pip check",
-            pipArgs: "-u -m pip check");
+        var checkResult = await RunPackageToolAsync(tool, "check", repoDir, venvDir, progress, ct);
         if (!checkResult.Success)
         {
             Logger.Warning("AI-Toolkit packages in {Dir} do not fit together: {Output}", venvDir, checkResult.AllOutput);
@@ -232,10 +228,11 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
                 + Environment.NewLine + DescribeMisfits(checkResult.AllOutput));
         }
 
+        SetPackagesPending(venvDir, pending: false);
         progress?.Report($"Update complete. Version: {hash ?? "unknown"}");
 
         return new UpdateResult(true, hash,
-            hasChanges ? "Update completed successfully" : "Already up to date, packages checked");
+            hasChanges ? "Update completed successfully" : "Already up to date, packages in order");
     }
 
     /// <summary>
@@ -253,13 +250,118 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         return misfits.Count > 0 ? string.Join(Environment.NewLine, misfits) : checkOutput;
     }
 
-    private Task<CommandResult> RunUvOrPipAsync(
-        string? uvExe, string pythonExe, string workingDir, string venvDir,
-        IProgress<string>? progress, CancellationToken ct,
-        string uvArgs, string pipArgs)
-        => uvExe is not null
-            ? RunIsolatedAsync(uvExe, uvArgs, workingDir, progress, "uv", ct, venvDir)
-            : RunIsolatedAsync(pythonExe, pipArgs, workingDir, progress, "pip", ct, venvDir);
+    private static UpdateResult PackagesNotUpdated(string? hash, string reason)
+        => new(false, hash, $"The AI-Toolkit code is up to date, but its Python packages were not updated: {reason}");
+
+    private Task<CommandResult> RunPackageToolAsync(
+        PackageTool tool, string pipArguments, string workingDir, string venvDir,
+        IProgress<string>? progress, CancellationToken ct)
+        => RunIsolatedAsync(
+            tool.Exe, (tool.IsUv ? "pip " : "-u -m pip ") + pipArguments,
+            workingDir, progress, tool.IsUv ? "uv" : "pip", ct, venvDir);
+
+    /// <summary>
+    /// The uv in the environment (put there by the installer) or in the toolkit's own <c>.uv</c>
+    /// folder, else the pip of the environment, else the uv of the PC. Null when there is none.
+    /// </summary>
+    private async Task<PackageTool?> ResolvePackageToolAsync(string repoDir, string venvDir, CancellationToken ct)
+    {
+        foreach (var uv in new[] { Path.Combine(venvDir, "Scripts", "uv.exe"), Path.Combine(repoDir, ".uv", "uv.exe") })
+        {
+            if (File.Exists(uv))
+                return new PackageTool(uv, IsUv: true);
+        }
+
+        var pythonExe = VenvPython(venvDir);
+        if ((await RunIsolatedAsync(pythonExe, "-m pip --version", repoDir, progress: null, null, ct, venvDir)).Success)
+            return new PackageTool(pythonExe, IsUv: false);
+
+        // An environment made by uv may come without pip.
+        return (await RunIsolatedAsync("uv", "--version", repoDir, progress: null, null, ct, venvDir)).Success
+            ? new PackageTool("uv", IsUv: true)
+            : null;
+    }
+
+    // ── Packages that still need an update ──
+
+    /// <summary>
+    /// True when an update did not finish the packages, or when an update from before issue #689
+    /// left its leftover. Only looks at files, so every update check can afford it.
+    /// </summary>
+    private static bool PackagesNeedUpdate(string repoDir)
+    {
+        var venvDir = ResolveVenvDir(repoDir);
+        if (venvDir is null)
+            return false;
+
+        // Without requirements an update would not touch the leftover, and the button would never go.
+        return File.Exists(Path.Combine(venvDir, PackagesPendingMarker))
+            || (File.Exists(Path.Combine(repoDir, "requirements.txt")) && HasLeftoverThatTransformersRulesOut(venvDir));
+    }
+
+    private static void SetPackagesPending(string venvDir, bool pending)
+    {
+        var marker = Path.Combine(venvDir, PackagesPendingMarker);
+        try
+        {
+            if (pending)
+                File.WriteAllText(marker, "Diffusion Nexus has not finished updating the packages of this environment.");
+            else
+                File.Delete(marker);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logger.Warning(ex, "Could not {Action} {Marker}", pending ? "write" : "delete", marker);
+        }
+    }
+
+    /// <summary>
+    /// Whether the installed kernels is newer than the installed transformers allows. transformers
+    /// names that bound in its METADATA, but only for an optional extra, so "pip check" passes over it.
+    /// </summary>
+    private static bool HasLeftoverThatTransformersRulesOut(string venvDir)
+    {
+        try
+        {
+            var sitePackages = new DirectoryInfo(Path.Combine(venvDir, "Lib", "site-packages"));
+            if (!sitePackages.Exists)
+                return false;
+
+            var leftover = sitePackages.EnumerateDirectories($"{LeftoverPackage}-*.dist-info").FirstOrDefault();
+            var transformers = sitePackages.EnumerateDirectories("transformers-*.dist-info").FirstOrDefault();
+            if (leftover is null || transformers is null)
+                return false;
+
+            var bound = File.ReadLines(Path.Combine(transformers.FullName, "METADATA"))
+                .Select(line => LeftoverBound.Match(line))
+                .FirstOrDefault(match => match.Success);
+            if (bound is null)
+                return false;
+
+            var comparison = ParseVersion(leftover.Name[(LeftoverPackage.Length + 1)..])
+                .CompareTo(ParseVersion(bound.Groups["version"].Value));
+            return bound.Groups["orEqual"].Length > 0 ? comparison > 0 : comparison >= 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logger.Debug(ex, "Could not read the packages of {Dir}", venvDir);
+            return false;
+        }
+    }
+
+    /// <summary>The upper bound in a line such as <c>Requires-Dist: kernels&lt;0.13,&gt;=0.12.0; extra == "kernels"</c>.</summary>
+    private static readonly Regex LeftoverBound = new(
+        $@"^Requires-Dist: {LeftoverPackage}\b[^;]*?<(?<orEqual>=?)\s*(?<version>\d+(\.\d+)*)", RegexOptions.Compiled);
+
+    /// <summary>The leading numbers of a version as major.minor.patch, so 0.9 equals 0.9.0.</summary>
+    private static Version ParseVersion(string text)
+    {
+        var parts = Regex.Match(text, @"^\d+(\.\d+)*").Value.Split('.')
+            .Select(part => int.TryParse(part, out var number) ? number : 0)
+            .Concat([0, 0, 0])
+            .ToArray();
+        return new Version(parts[0], parts[1], parts[2]);
+    }
 
     /// <summary>
     /// Resolves the AI-Toolkit git repo directory. The update.bat <c>cd</c>s into
@@ -299,25 +401,16 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         return null;
     }
 
-    private static string? ResolveVenvPythonExecutable(string venvDir)
-    {
-        var win = Path.Combine(venvDir, "Scripts", "python.exe");
-        if (File.Exists(win)) return win;
+    /// <summary>
+    /// The environment the toolkit itself uses: <c>.venv</c> (made by its run_windows.bat) before
+    /// <c>venv</c>, whichever holds a Python first.
+    /// </summary>
+    private static string? ResolveVenvDir(string repoDir)
+        => new[] { ".venv", "venv" }
+            .Select(name => Path.Combine(repoDir, name))
+            .FirstOrDefault(dir => File.Exists(VenvPython(dir)));
 
-        // TODO: Linux Implementation - venv/bin/python on Linux
-        var lin = Path.Combine(venvDir, "bin", "python");
-        return File.Exists(lin) ? lin : null;
-    }
-
-    private static string? ResolveVenvUvExecutable(string venvDir)
-    {
-        var win = Path.Combine(venvDir, "Scripts", "uv.exe");
-        if (File.Exists(win)) return win;
-
-        // TODO: Linux Implementation - venv/bin/uv on Linux
-        var lin = Path.Combine(venvDir, "bin", "uv");
-        return File.Exists(lin) ? lin : null;
-    }
+    private static string VenvPython(string venvDir) => Path.Combine(venvDir, "Scripts", "python.exe");
 
     /// <summary>
     /// Detects the current branch for a git directory. If in detached HEAD state,
@@ -490,6 +583,8 @@ public sealed class AIToolkitUpdateService : IInstallerUpdateService
         "PIP_CONFIG_FILE", "PIP_REQUIRE_VIRTUALENV", "VIRTUAL_ENV",
         "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "PYENV_ROOT", "PYENV_VERSION"
     };
+
+    private sealed record PackageTool(string Exe, bool IsUv);
 
     private sealed record CommandResult(bool Success, string Output)
     {
