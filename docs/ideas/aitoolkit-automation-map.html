@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Diffusion Nexus ⇄ AI-Toolkit — training automation map</title>
+<style>
+  :root {
+    --dn: #2f6fdb; --dn-soft: #e7efff;
+    --ait: #d9772b; --ait-soft: #fff0e3;
+    --new: #1f9d6b; --new-soft: #e3f6ee;
+    --warn: #c0392b; --warn-soft: #fdecea;
+    --disk: #6b7280; --disk-soft: #f1f2f4;
+    --ink: #1d2330; --muted: #5d6573; --line: #d9dde4; --bg: #fafbfc;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif; }
+  main { max-width: 1240px; margin: 0 auto; padding: 32px 28px 64px; }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  h2 { font-size: 20px; margin: 44px 0 6px; padding-top: 12px; border-top: 1px solid var(--line); }
+  h2 .num { display: inline-block; width: 30px; height: 30px; border-radius: 50%; background: var(--ink);
+            color: #fff; text-align: center; line-height: 30px; font-size: 15px; margin-right: 8px; }
+  .lede { color: var(--muted); margin: 0 0 16px; max-width: 900px; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; color: var(--muted); margin: 10px 0 0; }
+  .legend span::before { content: ""; display: inline-block; width: 12px; height: 12px; border-radius: 3px;
+                         margin-right: 6px; vertical-align: -1px; background: var(--c); }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+  svg text { font-family: "Segoe UI", system-ui, sans-serif; }
+  code, .ep { font-family: "Cascadia Code", Consolas, monospace; font-size: 12.5px; }
+  .ep { display: inline-block; background: var(--ait-soft); color: #8a4510; border: 1px solid #f2cfae;
+        border-radius: 5px; padding: 1px 6px; margin: 2px 3px 2px 0; white-space: normal; overflow-wrap: anywhere; }
+
+  /* target pipeline */
+  .pipe { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
+  .stage { position: relative; background: #fff; border: 1px solid var(--line); border-top: 4px solid var(--new);
+           border-radius: 10px; padding: 12px 12px 14px; }
+  .stage:not(:last-child)::after { content: "➜"; position: absolute; right: -14px; top: 18px; color: var(--new);
+                                   font-size: 16px; }
+  .stage h3 { margin: 0 0 2px; font-size: 15px; }
+  .stage .who { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+  .stage p { margin: 0 0 8px; font-size: 13.5px; }
+  .stage .letters { font-size: 12px; color: var(--new); font-weight: 600; }
+
+  /* endpoint map */
+  .epgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
+  .epgrid h3 { margin: 0 0 8px; font-size: 15px; }
+  .epgrid table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .epgrid td { padding: 4px 0; vertical-align: top; border-top: 1px solid #eef0f3; }
+  .epgrid td:first-child { width: 54%; padding-right: 8px; }
+  .epgrid .ep { font-size: 11.5px; }
+  .tag-new { font-size: 10.5px; font-weight: 700; color: #fff; background: var(--ait); border-radius: 4px;
+             padding: 0 5px; margin-left: 4px; vertical-align: 1px; }
+
+  /* improvement cards */
+  .ideas { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
+  .idea { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; position: relative; }
+  .idea .id { position: absolute; top: 12px; right: 14px; width: 28px; height: 28px; border-radius: 50%;
+              background: var(--new); color: #fff; font-weight: 700; text-align: center; line-height: 28px; }
+  .idea h3 { margin: 0 34px 4px 0; font-size: 15.5px; }
+  .idea p { margin: 6px 0; font-size: 13.5px; }
+  .idea .removes { color: var(--warn); font-size: 13px; }
+  .idea .uses { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .badges { display: flex; gap: 6px; margin: 4px 0 6px; }
+  .badge { font-size: 11.5px; border-radius: 4px; padding: 1px 7px; border: 1px solid var(--line); color: var(--muted); }
+  .badge.v-high { border-color: #9fd9bf; background: var(--new-soft); color: #136b49; }
+  .badge.e-low { border-color: #b9cdf5; background: var(--dn-soft); color: #1d4fa8; }
+  .badge.e-high { border-color: #f2b8b1; background: var(--warn-soft); color: #8e2a1f; }
+  .tier { grid-column: 1 / -1; font-weight: 700; font-size: 13px; letter-spacing: .04em; text-transform: uppercase;
+          color: var(--muted); margin: 10px 0 -4px; }
+
+  .two { display: grid; grid-template-columns: 560px 1fr; gap: 20px; align-items: start; margin-top: 14px; }
+  .roadmap ol { margin: 0; padding-left: 22px; }
+  .roadmap li { margin: 0 0 10px; }
+  .roadmap li b { color: var(--new); }
+
+  .risks { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-top: 14px; }
+  .risk { background: #fff; border: 1px solid var(--line); border-left: 4px solid var(--warn); border-radius: 8px;
+          padding: 10px 14px; font-size: 13.5px; }
+  .risk b { display: block; margin-bottom: 2px; }
+  .risk .fix { color: var(--new); }
+  footer { margin-top: 40px; color: var(--muted); font-size: 12.5px; }
+  @media print { body { background: #fff; } .card, .stage, .idea, .risk { break-inside: avoid; } }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Diffusion Nexus ⇄ AI-Toolkit: training automation map</h1>
+<p class="lede">What the AI-Toolkit web UI's HTTP API offers today, and how Diffusion Nexus could use it so that a LoRA
+training round trip (dataset → job → watch → collect LoRA → test → fix dataset) happens without leaving the app.</p>
+<p class="sub">Based on the code of AI-Toolkit at <code>E:\AI\ai-toolkit</code>, commit <code>e811eda</code> (2026-12-01):
+42 routes under <code>/api</code> on port 8675, plus the inference engine. Diffusion Nexus side: <code>develop</code> as of 2026-12-05.</p>
+<div class="legend">
+  <span style="--c:var(--dn)">Diffusion Nexus (exists today)</span>
+  <span style="--c:var(--ait)">AI-Toolkit</span>
+  <span style="--c:var(--new)">Proposed (new)</span>
+  <span style="--c:var(--warn)">Manual step / app switch</span>
+  <span style="--c:var(--disk)">Shared disk</span>
+</div>
+
+<!-- ============================================================ 1 TODAY -->
+<h2><span class="num">1</span>Today: one training round crosses three apps</h2>
+<p class="lede">Diffusion Nexus copies the dataset into AI-Toolkit's <code>datasets</code> folder and can start the AI-Toolkit server
+without opening a browser. Everything after that happens by hand in the browser, Explorer and ComfyUI.</p>
+<div class="card">
+<svg viewBox="0 -36 1180 366" width="100%" role="img" aria-label="Current workflow swimlane">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#5d6573"/></marker>
+    <marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#c0392b"/></marker>
+  </defs>
+  <!-- lanes -->
+  <rect x="0" y="10" width="1180" height="92" rx="8" fill="#e7efff"/>
+  <rect x="0" y="116" width="1180" height="92" rx="8" fill="#fff0e3"/>
+  <rect x="0" y="222" width="1180" height="92" rx="8" fill="#f1f2f4"/>
+  <text x="14" y="52" font-size="14" font-weight="700" fill="#2f6fdb">Diffusion</text>
+  <text x="14" y="70" font-size="14" font-weight="700" fill="#2f6fdb">Nexus</text>
+  <text x="14" y="158" font-size="14" font-weight="700" fill="#d9772b">AI-Toolkit</text>
+  <text x="14" y="176" font-size="13" fill="#d9772b">(browser)</text>
+  <text x="14" y="264" font-size="14" font-weight="700" fill="#6b7280">Explorer +</text>
+  <text x="14" y="282" font-size="14" font-weight="700" fill="#6b7280">ComfyUI</text>
+
+  <!-- step boxes -->
+  <g font-size="12.5" fill="#1d2330">
+    <rect x="110" y="28" width="150" height="56" rx="7" fill="#fff" stroke="#2f6fdb" stroke-width="1.5"/>
+    <text x="122" y="51" font-weight="700">1 Curate + caption</text>
+    <text x="122" y="69" fill="#5d6573">dataset, versions</text>
+
+    <rect x="290" y="28" width="160" height="56" rx="7" fill="#fff" stroke="#2f6fdb" stroke-width="1.5"/>
+    <text x="302" y="51" font-weight="700">2 Export → AI-Toolkit</text>
+    <text x="302" y="69" fill="#5d6573">file copy into datasets\</text>
+
+    <rect x="480" y="128" width="190" height="68" rx="7" fill="#fff" stroke="#d9772b" stroke-width="1.5"/>
+    <text x="492" y="149" font-weight="700">3 Fill in the New Job form</text>
+    <text x="492" y="166" fill="#5d6573">model, dataset path, trigger,</text>
+    <text x="492" y="182" fill="#5d6573">steps, sample prompts</text>
+
+    <rect x="700" y="128" width="170" height="68" rx="7" fill="#fff" stroke="#d9772b" stroke-width="1.5"/>
+    <text x="712" y="149" font-weight="700">4 Start, then keep</text>
+    <text x="712" y="166" fill="#5d6573">checking log, loss chart,</text>
+    <text x="712" y="182" fill="#5d6573">samples (hours)</text>
+
+    <rect x="900" y="234" width="130" height="68" rx="7" fill="#fff" stroke="#6b7280" stroke-width="1.5"/>
+    <text x="912" y="255" font-weight="700">5 Find + copy</text>
+    <text x="912" y="272" fill="#5d6573">best checkpoint</text>
+    <text x="912" y="288" fill="#5d6573">to loras folder</text>
+
+    <rect x="1048" y="234" width="122" height="68" rx="7" fill="#fff" stroke="#6b7280" stroke-width="1.5"/>
+    <text x="1060" y="255" font-weight="700">6 Test it</text>
+    <text x="1060" y="272" fill="#5d6573">prompts in</text>
+    <text x="1060" y="288" fill="#5d6573">ComfyUI</text>
+  </g>
+
+  <!-- arrows -->
+  <path d="M260,56 L288,56" stroke="#5d6573" stroke-width="1.6" fill="none" marker-end="url(#ar)"/>
+  <path d="M450,56 C500,56 520,90 560,126" stroke="#c0392b" stroke-width="2" stroke-dasharray="5 4" fill="none" marker-end="url(#arw)"/>
+  <path d="M670,162 L698,162" stroke="#5d6573" stroke-width="1.6" fill="none" marker-end="url(#ar)"/>
+  <path d="M870,162 C910,162 930,200 950,232" stroke="#c0392b" stroke-width="2" stroke-dasharray="5 4" fill="none" marker-end="url(#arw)"/>
+  <path d="M1030,268 L1046,268" stroke="#5d6573" stroke-width="1.6" fill="none" marker-end="url(#ar)"/>
+  <path d="M1110,232 L1110,218 Q1110,212 1118,212 L1166,212 Q1174,212 1174,204 L1174,-4 Q1174,-12 1166,-12 L193,-12 Q185,-12 185,-4 L185,26" stroke="#c0392b" stroke-width="2" stroke-dasharray="5 4" fill="none" marker-end="url(#arw)"/>
+
+  <!-- switch markers -->
+  <g font-size="11.5" font-weight="700" fill="#c0392b">
+    <circle cx="512" cy="88" r="11" fill="#fdecea" stroke="#c0392b"/><text x="508" y="92">⇄</text>
+    <text x="528" y="92">switch app, retype what DN already knows</text>
+    <circle cx="922" cy="200" r="11" fill="#fdecea" stroke="#c0392b"/><text x="918" y="204">⇄</text>
+    <text x="760" y="222">switch, dig in output\&lt;job&gt;\</text>
+    <text x="470" y="-20">⇄ result is weak → back to step 1, the round starts again</text>
+  </g>
+</svg>
+</div>
+
+<!-- ============================================================ 2 ARCHITECTURE -->
+<h2><span class="num">2</span>Target: AI-Toolkit becomes a training backend that Diffusion Nexus drives</h2>
+<p class="lede">The AI-Toolkit UI server already has a full REST API; its own web page is just one client of it. Diffusion Nexus already starts
+that server (<code>PackageProcessManager</code> runs <code>npm run build_and_start</code>, port 8675), so it can become a second client.
+No change to AI-Toolkit is needed for anything on this page.</p>
+<div class="card">
+<svg viewBox="0 0 1180 420" width="100%" role="img" aria-label="Target architecture">
+  <defs>
+    <marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1d2330"/></marker>
+  </defs>
+  <!-- DN -->
+  <rect x="10" y="10" width="440" height="290" rx="12" fill="#e7efff" stroke="#2f6fdb" stroke-width="1.5"/>
+  <text x="28" y="38" font-size="16" font-weight="700" fill="#2f6fdb">Diffusion Nexus</text>
+  <g font-size="13">
+    <rect x="28" y="54" width="190" height="46" rx="7" fill="#fff" stroke="#2f6fdb"/>
+    <text x="40" y="74" font-weight="600">Dataset Management</text><text x="40" y="91" fill="#5d6573" font-size="12">datasets, captions, versions</text>
+    <rect x="240" y="54" width="190" height="46" rx="7" fill="#fff" stroke="#2f6fdb"/>
+    <text x="252" y="74" font-weight="600">Package process manager</text><text x="252" y="91" fill="#5d6573" font-size="12">starts AI-Toolkit, no browser</text>
+
+    <rect x="28" y="114" width="402" height="74" rx="7" fill="#e3f6ee" stroke="#1f9d6b" stroke-width="2"/>
+    <text x="40" y="136" font-weight="700" fill="#136b49">NEW  Training panel + AiToolkitClient</text>
+    <text x="40" y="155" font-size="12" fill="#1d2330">Train button · job templates · live status · log · loss chart</text>
+    <text x="40" y="172" font-size="12" fill="#1d2330">samples per step · checkpoint picker · queue · notifications</text>
+
+    <rect x="28" y="202" width="128" height="46" rx="7" fill="#fff" stroke="#2f6fdb"/>
+    <text x="40" y="222" font-weight="600">LoRA Viewer</text><text x="40" y="239" fill="#5d6573" font-size="12">+ base-model folders</text>
+    <rect x="166" y="202" width="128" height="46" rx="7" fill="#fff" stroke="#2f6fdb"/>
+    <text x="178" y="222" font-weight="600">Engine</text><text x="178" y="239" fill="#5d6573" font-size="12">embedded ComfyUI</text>
+    <rect x="304" y="202" width="126" height="46" rx="7" fill="#fff" stroke="#2f6fdb"/>
+    <text x="316" y="222" font-weight="600">Unified Console</text><text x="316" y="239" fill="#5d6573" font-size="12">step logging</text>
+    <text x="28" y="272" font-size="12" fill="#5d6573">The new panel feeds the existing parts: finished LoRAs → LoRA Viewer,</text>
+    <text x="28" y="288" font-size="12" fill="#5d6573">test runs → Engine, every step → Unified Console.</text>
+  </g>
+
+  <!-- wire -->
+  <line x1="450" y1="150" x2="640" y2="150" stroke="#1d2330" stroke-width="2" marker-end="url(#ar2)"/>
+  <line x1="640" y1="174" x2="450" y2="174" stroke="#1d2330" stroke-width="2" marker-end="url(#ar2)"/>
+  <text x="470" y="140" font-size="12.5" font-weight="700">HTTP JSON, localhost:8675</text>
+  <text x="470" y="194" font-size="12" fill="#5d6573">poll every 2–5 s</text>
+  <text x="470" y="210" font-size="12" fill="#5d6573">(no webhooks exist)</text>
+  <text x="470" y="232" font-size="12" fill="#5d6573">optional Bearer token;</text>
+  <text x="470" y="248" font-size="12" fill="#5d6573">DN starts the server,</text>
+  <text x="470" y="264" font-size="12" fill="#5d6573">so DN can set it</text>
+
+  <!-- AIT -->
+  <rect x="640" y="10" width="530" height="290" rx="12" fill="#fff0e3" stroke="#d9772b" stroke-width="1.5"/>
+  <text x="658" y="38" font-size="16" font-weight="700" fill="#d9772b">AI-Toolkit (unchanged)</text>
+  <g font-size="13">
+    <rect x="658" y="54" width="240" height="74" rx="7" fill="#fff" stroke="#d9772b"/>
+    <text x="670" y="76" font-weight="600">Next.js UI server  /api/*</text>
+    <text x="670" y="95" font-size="12" fill="#5d6573">datasets · jobs · queue · settings</text>
+    <text x="670" y="112" font-size="12" fill="#5d6573">gpu/cpu · loras · scripts · inference</text>
+    <rect x="914" y="54" width="238" height="74" rx="7" fill="#fff" stroke="#d9772b"/>
+    <text x="926" y="76" font-weight="600">SQLite  aitk_db.db</text>
+    <text x="926" y="95" font-size="12" fill="#5d6573">Job: status, step/total_steps, info,</text>
+    <text x="926" y="112" font-size="12" fill="#5d6573">speed, flags: stop, save_now, sample_now</text>
+    <rect x="658" y="142" width="240" height="60" rx="7" fill="#fff" stroke="#d9772b"/>
+    <text x="670" y="164" font-weight="600">Queue worker (per GPU set)</text>
+    <text x="670" y="182" font-size="12" fill="#5d6573">picks queued jobs, spawns trainer</text>
+    <rect x="914" y="142" width="238" height="60" rx="7" fill="#fff" stroke="#d9772b"/>
+    <text x="926" y="164" font-weight="600">Python trainer (run.py)</text>
+    <text x="926" y="182" font-size="12" fill="#5d6573">reads flags from the DB each step</text>
+    <rect x="658" y="216" width="494" height="60" rx="7" fill="#fff" stroke="#d9772b"/>
+    <text x="670" y="238" font-weight="600">Inference engine (FastAPI, own port, proxied as /api/inference/*)</text>
+    <text x="670" y="256" font-size="12" fill="#5d6573">/generate · /stream/{id} · /models · /assets · /unload · /queue · /cancel</text>
+  </g>
+
+  <!-- disk -->
+  <rect x="10" y="320" width="1160" height="90" rx="12" fill="#f1f2f4" stroke="#6b7280" stroke-dasharray="6 4"/>
+  <text x="28" y="346" font-size="15" font-weight="700" fill="#6b7280">Shared disk (read paths from GET /api/settings, don't guess)</text>
+  <g font-size="12.5" fill="#1d2330">
+    <text x="28" y="372"><tspan font-weight="700">DATASETS_FOLDER</tspan>\&lt;name&gt;\  images + .txt captions (DN writes here today)</text>
+    <text x="28" y="394"><tspan font-weight="700">MODELS_PATH</tspan>\loras\  LoRAs the AI-Toolkit Generate page sees</text>
+    <text x="600" y="372"><tspan font-weight="700">TRAINING_FOLDER</tspan>\&lt;job&gt;\  *.safetensors per save step, optimizer.pt,</text>
+    <text x="600" y="394">samples\ (+ prompt .txt), log.txt, loss_log.db, notes.md, plugin.html</text>
+  </g>
+  <line x1="230" y1="300" x2="230" y2="320" stroke="#6b7280" stroke-width="1.5"/>
+  <line x1="900" y1="300" x2="900" y2="320" stroke="#6b7280" stroke-width="1.5"/>
+</svg>
+</div>
+
+<!-- ============================================================ 3 TARGET FLOW -->
+<h2><span class="num">3</span>The same round, inside Diffusion Nexus</h2>
+<p class="lede">Each stage names the endpoints it uses. The letters point to the improvement cards in section 5.</p>
+<div class="pipe">
+  <div class="stage">
+    <h3>Prepare</h3><div class="who">Dataset Management</div>
+    <p>Curate and caption as today. Export goes to the folder AI-Toolkit reports, not a guessed one.</p>
+    <span class="ep">GET /api/settings</span><span class="ep">GET /api/datasets/list</span>
+    <div class="letters">D · G</div>
+  </div>
+  <div class="stage">
+    <h3>Configure</h3><div class="who">"Train this dataset" dialog</div>
+    <p>Pick a template job, enter the trigger word, steps and sample prompts (suggested from the captions). AI-Toolkit starts on its own if it isn't running.</p>
+    <span class="ep">GET /api/jobs?job_type=train</span><span class="ep">POST /api/jobs</span><span class="ep">GET /api/gpu</span>
+    <div class="letters">A · H · K</div>
+  </div>
+  <div class="stage">
+    <h3>Train</h3><div class="who">Queue, one or many</div>
+    <p>Start now or queue several datasets or variants (rank, LR) for the night. Stop, kill, save now, sample now.</p>
+    <span class="ep">GET …/start</span><span class="ep">GET /api/queue/{gpu}/start</span><span class="ep">…/stop</span><span class="ep">…/kill</span><span class="ep">…/save_now</span><span class="ep">…/sample_now</span>
+    <div class="letters">F</div>
+  </div>
+  <div class="stage">
+    <h3>Watch</h3><div class="who">Training panel</div>
+    <p>Progress, speed, ETA, live log, loss chart and the sample grid, without the browser. Toast when done or failed.</p>
+    <span class="ep">GET /api/jobs?only_active=true</span><span class="ep">…/log?offset=</span><span class="ep">…/loss?since_step=</span><span class="ep">…/samples</span><span class="ep">/api/img/…?thumb=1</span>
+    <div class="letters">B</div>
+  </div>
+  <div class="stage">
+    <h3>Collect</h3><div class="who">Checkpoint picker → LoRA Viewer</div>
+    <p>Compare samples per save step, promote the best checkpoint into the right base-model LoRA folder with a sidecar of training facts.</p>
+    <span class="ep">GET …/files</span><span class="ep">POST /api/files/info</span><span class="ep">GET /api/files/…</span>
+    <div class="letters">C · E</div>
+  </div>
+  <div class="stage">
+    <h3>Test &amp; iterate</h3><div class="who">Engine / AIT inference</div>
+    <p>Run a fixed prompt set over 2–4 checkpoints, show an XY grid. Weak result → jump to the dataset images, next version, train again.</p>
+    <span class="ep">/api/inference/generate</span><span class="ep">/api/inference/stream/{id}</span><span class="ep">…/notes</span>
+    <div class="letters">I · J</div>
+  </div>
+</div>
+
+<!-- ============================================================ 4 ENDPOINT MAP -->
+<h2><span class="num">4</span>What the AI-Toolkit API offers (commit e811eda)</h2>
+<p class="lede">All routes are on the UI server. Most actions are <code>GET</code> calls that flip a flag in the SQLite job row; the
+trainer and the queue worker read those flags. <span class="tag-new">NEW</span> marks routes missing from the older install at
+<code>E:\AI\Toolkit\AI-Toolkit</code> (March 2026), so Diffusion Nexus has to check for each route before it offers a feature.</p>
+<div class="epgrid">
+  <div class="card"><h3>Jobs: create and control</h3><table>
+    <tr><td><span class="ep">GET /api/jobs</span></td><td>All jobs, or <code>?id=</code>, <code>?job_ref=</code>, <code>?job_type=</code>, <code>?only_active=true</code> (cached 5 s)</td></tr>
+    <tr><td><span class="ep">POST /api/jobs</span></td><td>Create or update: <code>name</code> (unique, 409 if taken), <code>gpu_ids</code>, full <code>job_config</code> JSON, <code>job_type</code>, <code>job_ref</code></td></tr>
+    <tr><td><span class="ep">…/{id}/start</span></td><td>Put the job at the back of its GPU queue (status queued)</td></tr>
+    <tr><td><span class="ep">…/{id}/stop</span></td><td>Graceful stop via DB flag; force-kill after 60 s on Windows</td></tr>
+    <tr><td><span class="ep">…/{id}/kill</span><span class="tag-new">NEW</span></td><td>Kill the process tree now</td></tr>
+    <tr><td><span class="ep">…/{id}/mark_stopped</span></td><td>Fix up a row whose process died</td></tr>
+    <tr><td><span class="ep">…/{id}/save_now</span><span class="tag-new">NEW</span><br><span class="ep">…/{id}/sample_now</span><span class="tag-new">NEW</span></td><td>Save a checkpoint / render samples at the next step</td></tr>
+    <tr><td><span class="ep">…/{id}/delete</span></td><td>Delete the row <b>and its output folder</b></td></tr>
+  </table></div>
+
+  <div class="card"><h3>Jobs: results and progress</h3><table>
+    <tr><td>Job row fields</td><td><code>status</code>, <code>step</code>, <code>total_steps</code>, <code>info</code>, <code>speed_string</code>, <code>queue_position</code>, <code>pid</code></td></tr>
+    <tr><td><span class="ep">…/{id}/log?offset=N</span></td><td>Only the bytes added since N; <code>reset</code> if the log was restarted</td></tr>
+    <tr><td><span class="ep">…/{id}/loss?since_step=N</span></td><td>Every metric series from <code>loss_log.db</code>, gzipped (DELETE drops a step range)</td></tr>
+    <tr><td><span class="ep">…/{id}/samples</span></td><td>Sample images/videos/audio + prompt sidecars</td></tr>
+    <tr><td><span class="ep">…/{id}/files</span></td><td>Every <code>.safetensors</code> checkpoint with size, plus <code>optimizer.pt</code></td></tr>
+    <tr><td><span class="ep">…/{id}/notes</span><span class="tag-new">NEW</span></td><td>Read/write <code>notes.md</code> in the job folder</td></tr>
+    <tr><td><span class="ep">POST /api/files/info</span><span class="tag-new">NEW</span></td><td>safetensors header: metadata, tensors, params, dtypes</td></tr>
+    <tr><td><span class="ep">GET /api/files/…</span><br><span class="ep">GET /api/img/…?thumb=1</span></td><td>Stream a file with range support; 300 px thumbs for samples</td></tr>
+    <tr><td><span class="ep">POST /api/zip</span></td><td>Zip samples, a dataset, or only its captions</td></tr>
+  </table></div>
+
+  <div class="card"><h3>Datasets and captions</h3><table>
+    <tr><td><span class="ep">GET /api/datasets/list</span></td><td>Dataset folder names</td></tr>
+    <tr><td><span class="ep">POST /api/datasets/listImages</span></td><td>All media in a dataset (images, video, audio), recursive</td></tr>
+    <tr><td><span class="ep">POST /api/datasets/upload</span></td><td>Multipart upload; <b>renames files</b> (non-ASCII → <code>_</code>)</td></tr>
+    <tr><td><span class="ep">POST /api/caption/get</span><br><span class="ep">POST /api/caption/getBatch</span><span class="tag-new">NEW</span></td><td>Read captions (any extension)</td></tr>
+    <tr><td><span class="ep">POST /api/img/caption</span></td><td>Write one caption</td></tr>
+    <tr><td><span class="ep">POST /api/img/delete</span></td><td>Delete an image and its <code>.txt</code></td></tr>
+    <tr><td>Caption jobs</td><td><code>POST /api/jobs</code> with <code>job_type: "caption"</code>, <code>job_ref</code> = dataset path</td></tr>
+  </table></div>
+
+  <div class="card"><h3>Queue and machine</h3><table>
+    <tr><td><span class="ep">GET /api/queue</span></td><td>One queue per GPU set, running or not</td></tr>
+    <tr><td><span class="ep">…/queue/{gpu}/start</span><br><span class="ep">…/queue/{gpu}/stop</span></td><td>Run or pause a queue</td></tr>
+    <tr><td><span class="ep">GET /api/gpu</span></td><td>nvidia-smi: VRAM total/free, load, temperature, power</td></tr>
+    <tr><td><span class="ep">GET /api/cpu</span></td><td>CPU, RAM</td></tr>
+    <tr><td><span class="ep">GET /api/monitor</span><span class="tag-new">NEW</span></td><td>SSE stream of system stats (not job events)</td></tr>
+  </table></div>
+
+  <div class="card"><h3>Settings, models, scripts</h3><table>
+    <tr><td><span class="ep">GET/POST /api/settings</span></td><td><code>DATASETS_FOLDER</code>, <code>TRAINING_FOLDER</code>, <code>MODELS_PATH</code>, <code>HF_TOKEN</code></td></tr>
+    <tr><td><span class="ep">GET /api/loras</span><span class="tag-new">NEW</span></td><td>Checkpoints of all train jobs + everything in <code>MODELS_PATH\loras</code></td></tr>
+    <tr><td><span class="ep">POST /api/loras/upload</span><span class="tag-new">NEW</span></td><td>Chunked, resumable LoRA upload</td></tr>
+    <tr><td><span class="ep">GET /api/model_archs</span><span class="tag-new">NEW</span></td><td>Extension model modules (which archs exist)</td></tr>
+    <tr><td><span class="ep">POST /api/scripts</span><span class="tag-new">NEW</span></td><td>Run a <code>ui_scripts\*.py</code> (e.g. <code>merge_loras.py</code>), JSON result or NDJSON stream</td></tr>
+    <tr><td><span class="ep">GET /api/auth</span></td><td>Token check; read key for image URLs</td></tr>
+  </table></div>
+
+  <div class="card"><h3>Inference engine</h3><table>
+    <tr><td><span class="ep">GET /api/inference/status</span><span class="tag-new">NEW</span></td><td>Is an engine job running and ready</td></tr>
+    <tr><td><span class="ep">/api/inference/generate</span></td><td>Start a generation (with LoRAs); result streams</td></tr>
+    <tr><td><span class="ep">/api/inference/stream/{id}</span></td><td>Frames/progress of one request</td></tr>
+    <tr><td><span class="ep">…/models  …/queue  …/cancel  …/unload  …/assets  …/outputs</span></td><td>Model list, queue, cancel, free VRAM, upload control images, fetch results</td></tr>
+    <tr><td>Started as</td><td>a job of <code>job_type: "inference"</code>; it takes the GPU like a training run</td></tr>
+  </table></div>
+</div>
+
+<!-- ============================================================ 5 IDEAS -->
+<h2><span class="num">5</span>Improvements and automations</h2>
+<p class="lede">Each card lists the manual step it removes and the endpoints it needs. Value and effort are my estimates from the code,
+not measured.</p>
+<div class="ideas">
+  <div class="tier">Tier 1: take away the app switches</div>
+
+  <div class="idea"><div class="id">A</div><h3>"Train this dataset" button</h3>
+    <div class="badges"><span class="badge v-high">value high</span><span class="badge">effort medium</span></div>
+    <p>One dialog in Dataset Management creates and starts the job. The template is an <b>existing AI-Toolkit job</b>:
+    DN reads its <code>job_config</code>, swaps name, <code>folder_path</code>, trigger word, steps and sample prompts, and posts it as a new job.</p>
+    <p>Why a template job: the config schema changes with AI-Toolkit versions and with each model arch. The user sets a model up once
+    in AI-Toolkit's own form, and DN never has to know every field.</p>
+    <p class="removes">Removes: step 3 (the whole New Job form) and the first app switch.</p>
+    <div class="uses">GET /api/jobs?job_type=train · POST /api/jobs · GET …/start</div></div>
+
+  <div class="idea"><div class="id">B</div><h3>Training panel in Diffusion Nexus</h3>
+    <div class="badges"><span class="badge v-high">value high</span><span class="badge">effort medium</span></div>
+    <p>Progress bar with step/total, speed and ETA, the live log (incremental by byte offset), the loss chart (incremental by step)
+    and the newest samples. Stop, Kill, Save now, Sample now as buttons. Each step also goes to the Unified Console.</p>
+    <p>Windows toast when a job completes, fails or stalls (no step change for N minutes).</p>
+    <p class="removes">Removes: step 4, checking the browser tab for hours.</p>
+    <div class="uses">jobs?only_active · …/log?offset · …/loss?since_step · …/samples · …/stop · …/kill · …/save_now · …/sample_now</div></div>
+
+  <div class="idea"><div class="id">C</div><h3>Collect the finished LoRA automatically</h3>
+    <div class="badges"><span class="badge v-high">value high</span><span class="badge e-low">effort low</span></div>
+    <p>When a job turns <code>completed</code>, DN lists its checkpoints and copies the final one (or the one picked in E) into the
+    LoRA folder of the dataset's base model. It writes a sidecar with trigger word, base model, steps, rank, dataset name and version,
+    so the LoRA Viewer shows a real card right away.</p>
+    <p class="removes">Removes: step 5, digging in <code>output\&lt;job&gt;\</code>.</p>
+    <div class="uses">GET …/files · POST /api/files/info · GET /api/files/… (or a plain copy, same disk)</div></div>
+
+  <div class="idea"><div class="id">D</div><h3>Ask AI-Toolkit where its folders are</h3>
+    <div class="badges"><span class="badge">value medium</span><span class="badge e-low">effort very low</span></div>
+    <p>Today <code>ResolveAIToolkitDatasetsPath</code> guesses between <code>datasets</code> and <code>AI-Toolkit\datasets</code>. A user who moved
+    <code>DATASETS_FOLDER</code> in AI-Toolkit's settings gets the export in the wrong place. Read the real path from the API when
+    the server runs; keep the guess as the offline fallback.</p>
+    <div class="uses">GET /api/settings</div></div>
+
+  <div class="idea"><div class="id">K</div><h3>Start AI-Toolkit when needed</h3>
+    <div class="badges"><span class="badge">value medium</span><span class="badge e-low">effort low</span></div>
+    <p>"Train" with the server stopped starts it through the existing process manager, waits until <code>/api/auth</code> answers,
+    then goes on. DN can set <code>AI_TOOLKIT_AUTH</code> on the process it starts, so the API is locked to DN and the user.</p>
+    <div class="uses">PackageProcessManager (exists) · GET /api/auth</div></div>
+
+  <div class="tier">Tier 2: make training rounds better</div>
+
+  <div class="idea"><div class="id">E</div><h3>Pick the best checkpoint by its samples</h3>
+    <div class="badges"><span class="badge v-high">value high</span><span class="badge">effort medium</span></div>
+    <p>A grid: rows are sample prompts, columns are save steps (500, 1000, 1500…). Click a column to promote that checkpoint (feeds C).
+    Overtraining is easy to see side by side, which the AI-Toolkit page does not lay out this way.</p>
+    <div class="uses">GET …/samples · GET …/files · /api/img/…?thumb=1</div></div>
+
+  <div class="idea"><div class="id">F</div><h3>Queue and parameter sweeps</h3>
+    <div class="badges"><span class="badge">value medium</span><span class="badge">effort medium</span></div>
+    <p>Queue several datasets, or one dataset with variants (rank 16/32, two learning rates), and run them overnight. AI-Toolkit
+    already runs queued jobs one after another per GPU; DN only creates the jobs and starts the queue.</p>
+    <div class="uses">POST /api/jobs ×N · GET /api/queue · GET /api/queue/{gpu}/start</div></div>
+
+  <div class="idea"><div class="id">H</div><h3>Settings that fit the GPU</h3>
+    <div class="badges"><span class="badge">value medium</span><span class="badge">effort medium</span></div>
+    <p>Before posting, check free VRAM and warn or switch the template to its low-VRAM / quantized variant. Also warn when the Engine
+    or another job holds the GPU (training and ComfyUI on one card thrash).</p>
+    <div class="uses">GET /api/gpu · GET /api/jobs?only_active · GET /api/inference/status</div></div>
+
+  <div class="idea"><div class="id">J</div><h3>Training history per dataset</h3>
+    <div class="badges"><span class="badge">value medium</span><span class="badge">effort medium</span></div>
+    <p>Link each job to the dataset version it trained on: the dataset shows every run, its settings and the LoRA it produced.
+    DN writes the link into the job's <code>notes.md</code> too, so it survives outside DN. "Weak result" opens the dataset at that version.</p>
+    <div class="uses">GET /api/jobs?job_ref= · …/notes · DN database</div></div>
+
+  <div class="idea"><div class="id">G</div><h3>Two-way caption sync</h3>
+    <div class="badges"><span class="badge">value low–medium</span><span class="badge e-low">effort low</span></div>
+    <p>Captions fixed in AI-Toolkit's dataset viewer flow back into the DN dataset (and the other way), with a diff before overwrite.
+    DN already captions well, so AI-Toolkit caption jobs are only worth adding if they bring a model DN lacks.</p>
+    <div class="uses">POST /api/caption/getBatch · POST /api/img/caption</div></div>
+
+  <div class="tier">Tier 3: close the loop</div>
+
+  <div class="idea"><div class="id">I</div><h3>Test checkpoints automatically</h3>
+    <div class="badges"><span class="badge v-high">value high</span><span class="badge e-high">effort high</span></div>
+    <p>After training, render a fixed prompt set (trigger word + a few scenes) over the 2–4 best checkpoints at 2 strengths and show an XY grid.
+    Two engines are possible: DN's embedded ComfyUI (one workflow per base model, already in DN) or AI-Toolkit's own inference engine
+    (same models as the training, no extra workflow). The training must be finished first: both need the GPU.</p>
+    <p class="removes">Removes: step 6 in ComfyUI.</p>
+    <div class="uses">Engine (exists) or /api/inference/generate + /stream/{id}</div></div>
+
+  <div class="idea"><div class="id">L</div><h3>Draft the model card</h3>
+    <div class="badges"><span class="badge">value low–medium</span><span class="badge">effort medium</span></div>
+    <p>From the sidecar (C), the history (J) and the picked samples (E), prefill a description: base model, trigger word, steps,
+    recommended strength, example images with prompts. Ready to paste into Civitai.</p>
+    <div class="uses">no new endpoints</div></div>
+</div>
+
+<!-- ============================================================ 6 MATRIX + ROADMAP -->
+<h2><span class="num">6</span>Value against effort, and an order to build it in</h2>
+<div class="two">
+<div class="card">
+<svg viewBox="0 0 540 400" width="100%" role="img" aria-label="Value versus effort matrix">
+  <rect x="60" y="20" width="220" height="160" fill="#e3f6ee"/>
+  <rect x="280" y="20" width="220" height="160" fill="#fff8ec"/>
+  <rect x="60" y="180" width="220" height="160" fill="#f4f7fd"/>
+  <rect x="280" y="180" width="220" height="160" fill="#f6f6f7"/>
+  <g font-size="12" font-weight="700" fill="#5d6573">
+    <text x="68" y="38">DO FIRST</text><text x="288" y="38">PLAN AS A MILESTONE</text>
+    <text x="68" y="334">FOLD INTO ANOTHER ISSUE</text><text x="288" y="334">LATER / MAYBE</text>
+  </g>
+  <line x1="60" y1="340" x2="505" y2="340" stroke="#1d2330" stroke-width="1.5"/>
+  <line x1="60" y1="340" x2="60" y2="15" stroke="#1d2330" stroke-width="1.5"/>
+  <text x="230" y="370" font-size="13" fill="#1d2330">effort →</text>
+  <text x="22" y="200" font-size="13" fill="#1d2330" transform="rotate(-90 22 200)">value →</text>
+  <g font-size="13" font-weight="700" fill="#fff" text-anchor="middle">
+    <circle cx="170" cy="52" r="13" fill="#1f9d6b"/><text x="170" y="57">A</text>
+    <circle cx="236" cy="84" r="13" fill="#1f9d6b"/><text x="236" y="89">B</text>
+    <circle cx="140" cy="76" r="13" fill="#1f9d6b"/><text x="140" y="81">C</text>
+    <circle cx="104" cy="180" r="13" fill="#2f6fdb"/><text x="104" y="185">D</text>
+    <circle cx="300" cy="100" r="13" fill="#d9772b"/><text x="300" y="105">E</text>
+    <circle cx="310" cy="148" r="13" fill="#d9772b"/><text x="310" y="153">F</text>
+    <circle cx="214" cy="228" r="13" fill="#2f6fdb"/><text x="214" y="233">G</text>
+    <circle cx="336" cy="170" r="13" fill="#d9772b"/><text x="336" y="175">H</text>
+    <circle cx="420" cy="84" r="13" fill="#d9772b"/><text x="420" y="89">I</text>
+    <circle cx="360" cy="128" r="13" fill="#d9772b"/><text x="360" y="133">J</text>
+    <circle cx="120" cy="134" r="13" fill="#2f6fdb"/><text x="120" y="139">K</text>
+    <circle cx="380" cy="230" r="13" fill="#9aa1ad"/><text x="380" y="235">L</text>
+  </g>
+</svg>
+</div>
+<div class="card roadmap">
+  <p style="margin-top:0">A possible cut into issues, one PR each, each one usable on screen on its own:</p>
+  <ol>
+    <li><b>Train from Diffusion Nexus</b> (A + D + K): the client class, folder truth from the API, start the server on demand,
+      the Train dialog with a template job, status line in the Unified Console. First visible win: no New Job form.</li>
+    <li><b>Training panel</b> (B): progress, log, loss chart, samples, Stop/Kill/Save/Sample now, toast on finish.</li>
+    <li><b>Collect and pick the LoRA</b> (C + E): checkpoint grid by samples, promote into the base-model LoRA folder with a sidecar.</li>
+    <li><b>Queue and sweeps</b> (F + H): several jobs at once, VRAM check before posting.</li>
+    <li><b>Test checkpoints in the Engine</b> (I): fixed prompt set, XY grid.</li>
+    <li>Later: training history per dataset (J), caption sync (G), model card draft (L).</li>
+  </ol>
+  <p class="sub">Steps 1–3 already remove every app switch from section 1 except the ComfyUI test.</p>
+</div>
+</div>
+
+<!-- ============================================================ 7 RISKS -->
+<h2><span class="num">7</span>Gaps and traps found in the code</h2>
+<div class="risks">
+  <div class="risk"><b>No push events for jobs</b>Job state only comes by polling; <code>/api/monitor</code> streams system stats, not jobs.
+    <span class="fix">→ Poll <code>only_active=true</code> every 2–5 s (server caches 5 s); log and loss calls are incremental, so polling is cheap.</span></div>
+  <div class="risk"><b>The job config is AI-Toolkit's internal format</b>It changes between versions (the UI carries a <code>migrateJobConfig</code>), and each model arch adds fields.
+    <span class="fix">→ Clone a job the user made in AI-Toolkit and touch only name, dataset path, trigger, steps, prompts.</span></div>
+  <div class="risk"><b>Two AI-Toolkit versions on this PC</b>The March 2026 install has 26 routes; kill, save_now, sample_now, notes, loras, files/info, getBatch, inference and scripts are missing.
+    <span class="fix">→ Check each route once (404 = hide that button) instead of reading a version number.</span></div>
+  <div class="risk"><b>Upload API renames files</b><code>datasets/upload</code> replaces every character outside <code>a-zA-Z0-9.-</code> with <code>_</code>: two non-ASCII names can collide and overwrite.
+    <span class="fix">→ Keep the current file copy for local installs; use upload only for a remote AI-Toolkit.</span></div>
+  <div class="risk"><b>"Delete job" deletes the outputs</b><code>…/delete</code> removes the whole <code>TRAINING_FOLDER\&lt;job&gt;</code> folder, checkpoints included.
+    <span class="fix">→ DN never calls it unless C has already copied the LoRA out, and asks first.</span></div>
+  <div class="risk"><b>Job names are unique</b><code>POST /api/jobs</code> answers 409 for a taken name.
+    <span class="fix">→ Name as <code>&lt;dataset&gt;_v&lt;version&gt;</code> and add <code>_2</code>, <code>_3</code> on conflict.</span></div>
+  <div class="risk"><b>One GPU, three users</b>Training, AI-Toolkit inference and DN's ComfyUI Engine all want the same VRAM.
+    <span class="fix">→ Check before starting (H); run tests (I) only after the job ends.</span></div>
+  <div class="risk"><b>Stopping on Windows is slow on purpose</b>Stop sets a DB flag the trainer polls; the server force-kills only after 60 s.
+    <span class="fix">→ Show "Stopping…" until the status changes; offer Kill after the wait.</span></div>
+</div>
+
+<footer>Made 2026-12-05 from the source of AI-Toolkit (<code>ui\src\app\api\**\route.ts</code>, <code>ui\prisma\schema.prisma</code>,
+<code>ui\src\middleware.ts</code>, <code>extensions_built_in\inference_engine\server.py</code>) and Diffusion Nexus
+(<code>ExportDatasetDialogViewModel</code>, <code>PackageProcessManager</code>). Nothing here is built yet.</footer>
+</main>
+</body>
+</html>
