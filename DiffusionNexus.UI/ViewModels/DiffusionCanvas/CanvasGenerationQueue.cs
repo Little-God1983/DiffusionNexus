@@ -212,17 +212,51 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
     /// worker behind it: every later Generate would then stage slots that never run. Each batch is run
     /// and tidied by <see cref="RunOneAsync"/>, which does not throw.
     /// </summary>
+    /// <remarks>
+    /// A batch that ran has its task completed only after the worker has settled: whether it goes on,
+    /// and if not, <see cref="_pumping"/> cleared. Whoever awaits the batch can run as soon as it
+    /// completes (inline, or in the tests on another thread), and a Generate pressed then must find the
+    /// worker either carrying on or stopped, never between the two: stopped-but-flagged made that
+    /// Enqueue start no worker, so its batch never ran, and a worker still reading
+    /// <see cref="Batches"/> raced the Add (#686). A batch dropped from another batch's completion is
+    /// completed by <see cref="DropAll"/>, which puts the queue to rest first when nothing is left.
+    /// </remarks>
     private async Task PumpAsync()
     {
-        try
+        while (true)
         {
-            // Re-checked after every batch: completing a batch's task can enqueue the next one inline.
-            while (Batches.Count > 0)
-                await RunOneAsync(Batches[0]).ConfigureAwait(true);
-        }
-        finally
-        {
-            _pumping = false;
+            // Completing the previous batch's task can drop or clear the next one inline. DropAll has then
+            // put the queue to rest already; this only covers a path that left it busy.
+            if (Batches.Count == 0)
+            {
+                _pumping = false;
+                if (IsBusy)
+                {
+                    GoIdle();
+                    RaiseReadout();
+                }
+
+                return;
+            }
+
+            var batch = Batches[0];
+            var more = false;
+            try
+            {
+                await RunOneAsync(batch).ConfigureAwait(true);
+                more = Batches.Count > 0;
+            }
+            finally
+            {
+                if (!more)
+                    _pumping = false;
+
+                // Last, so whoever awaits the batch sees the queue, and the worker, already settled.
+                batch.Completion.TrySetResult();
+            }
+
+            if (!more)
+                return;
         }
     }
 
@@ -268,17 +302,26 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
         Trace(cancelled ? $"Batch #{batch.Number} cancelled." : $"Batch #{batch.Number} finished.");
 
         if (Batches.Count == 0)
-        {
-            ForgetPace();
-            _paceKey = null;
-            Guard(() => IsBusy = false);
-            Trace("The generation queue is empty.");
-        }
+            GoIdle();
 
         RaiseReadout();
 
-        // Last, so whoever awaits the batch sees the queue's state already settled.
-        batch.Completion.TrySetResult();
+        // The batch's task is completed by PumpAsync, once the worker itself has settled too.
+    }
+
+    /// <summary>
+    /// Nothing is left to run: the pace is forgotten and the queue stops being busy. Does nothing when
+    /// the queue already rests, so a drop between batches and the worker's exit do not do it twice.
+    /// </summary>
+    private void GoIdle()
+    {
+        if (!IsBusy)
+            return;
+
+        ForgetPace();
+        _paceKey = null;
+        Guard(() => IsBusy = false);
+        Trace("The generation queue is empty.");
     }
 
     /// <summary>
@@ -333,12 +376,10 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
 
     private void ClearQueued()
     {
-        var queued = Batches.Where(b => !ReferenceEquals(b, _running)).ToList();
-        foreach (var batch in queued)
-            Drop(batch);
+        var dropped = DropAll(Batches.Where(b => !ReferenceEquals(b, _running)).ToList());
 
-        if (queued.Count > 0)
-            Trace($"Cleared the queue: {queued.Count} batch(es) removed.");
+        if (dropped.Count > 0)
+            Trace($"Cleared the queue: {dropped.Count} batch(es) removed.");
     }
 
     /// <summary>
@@ -351,11 +392,8 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
             .Where(b => !ReferenceEquals(b, _running) && b.Work?.PendingImages is { } pending && pending() == 0)
             .ToList();
 
-        foreach (var batch in empty)
-        {
-            if (Drop(batch))
-                Trace($"Batch #{batch.Number} left the queue: every one of its slots was discarded.");
-        }
+        foreach (var batch in DropAll(empty))
+            Trace($"Batch #{batch.Number} left the queue: every one of its slots was discarded.");
 
         RaiseReadout();
     }
@@ -377,15 +415,33 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
         CancelRunning();
     }
 
-    private bool Drop(CanvasQueuedBatchViewModel batch)
+    private bool Drop(CanvasQueuedBatchViewModel batch) => DropAll([batch]).Count > 0;
+
+    /// <summary>
+    /// Takes the batches out of the queue (the running one stays) and returns the ones it took.
+    /// Every batch leaves before any of their tasks completes: whoever awaits one then finds the
+    /// queue as it will stay, not with the next dropped batch still listed.
+    /// </summary>
+    private List<CanvasQueuedBatchViewModel> DropAll(IReadOnlyList<CanvasQueuedBatchViewModel> batches)
     {
-        if (ReferenceEquals(batch, _running) || !Batches.Remove(batch))
-            return false;
+        var dropped = batches.Where(b => !ReferenceEquals(b, _running) && Batches.Remove(b)).ToList();
+        if (dropped.Count == 0)
+            return dropped;
+
+        // Nothing running and nothing left: this happens between two batches, when the one that
+        // just ended had these waiting behind it. Rest now, before their tasks complete, so whoever
+        // awaits one finds the queue settled (the worker's own exit then has nothing to do).
+        if (_running is null && Batches.Count == 0)
+            GoIdle();
 
         RaiseReadout();
-        Guard(() => batch.Work?.OnDropped?.Invoke());
-        batch.Completion.TrySetResult();
-        return true;
+        foreach (var batch in dropped)
+        {
+            Guard(() => batch.Work?.OnDropped?.Invoke());
+            batch.Completion.TrySetResult();
+        }
+
+        return dropped;
     }
 
     private void Trace(string message) => Guard(() => _trace(message));

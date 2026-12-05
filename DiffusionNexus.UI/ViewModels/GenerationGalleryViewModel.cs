@@ -51,16 +51,48 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     private int _sortGeneration;
 
     /// <summary>
+    /// Makes the stamp check and the publish of a pass one step. In the app
+    /// every pass resumes on the UI thread, so nothing can run between the
+    /// two and this lock is never contended. Without a UI thread (the unit
+    /// tests) two passes resume on two pool threads, and an older pass that
+    /// passed its check could otherwise publish over a newer one that started
+    /// and finished in between (#686).
+    /// It also guards the tag-cloud entry list and <see cref="ActiveTagFilters"/>,
+    /// which the cloud refresh reads while the chip commands change them.
+    /// Change and property notifications are raised while it is held, so a
+    /// handler must never wait on other work that needs it.
+    /// </summary>
+    private readonly object _publishLock = new();
+
+    /// <summary>
     /// Memoized tag-search results keyed by the (tag filters, NSFW mode)
     /// combination that produced them. The filter pipeline re-runs on every
     /// filename keystroke and every sort/date/favorites change — none of
     /// which alter tag inputs — so without this each keystroke re-issued the
     /// full correlated-EXISTS SQLite query. Invalidated whenever the
     /// underlying index data changes (build, prune).
+    /// One immutable record in one field, so a pass reads or replaces key and
+    /// results together: off the UI thread (the unit tests) two passes can
+    /// run this part at the same time, and three separate fields let one pass
+    /// read the other's results under its own key (#686).
     /// </summary>
-    private string? _tagSearchCacheKey;
-    private HashSet<string>? _cachedTagFilterMatches;
-    private HashSet<string>? _cachedKnownNsfwPaths;
+    private TagSearchMemo? _tagSearchMemo;
+
+    /// <summary>
+    /// Raised by every <see cref="InvalidateTagSearchCache"/>. A pass records
+    /// the value before it queries and stamps its memo with it; a memo whose
+    /// stamp is not current is a miss. Without the stamp, a lookup that was
+    /// still running when the index changed wrote its pre-change answer back
+    /// after the invalidation, and the next pass with the same filters (a sort
+    /// change, a keystroke) showed it (#686).
+    /// </summary>
+    private int _tagSearchMemoVersion;
+
+    private sealed record TagSearchMemo(string Key, int Version, HashSet<string>? TagMatches, HashSet<string>? KnownNsfwPaths);
+
+    /// <summary>Set by a filter pass that failed closed, cleared by the next one that did not.</summary>
+    private const string TagFilterUnavailableMessage =
+        "Tag filter unavailable — the tag index could not be queried. Clear filters to show all images.";
 
     /// <summary>
     /// Cancels the running index build. Non-null only for the duration of one
@@ -393,7 +425,11 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     [ObservableProperty]
     private string? _tagCloudSearchText;
 
-    partial void OnTagCloudSearchTextChanged(string? value) => ApplyTagCloudSearch();
+    partial void OnTagCloudSearchTextChanged(string? value)
+    {
+        lock (_publishLock)
+            ApplyTagCloudSearch();
+    }
 
     public ObservableCollection<string> ActiveTagFilters { get; } = [];
 
@@ -742,9 +778,36 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
         IsAdvancedSearchOpen = !IsAdvancedSearchOpen;
         if (IsAdvancedSearchOpen)
         {
-            _ = RefreshTagCloudAsync();
+            _lastTagCloudRefresh = RefreshTagCloudAsync();
         }
     }
+
+    /// <summary>The drawer's fire-and-forget tag-cloud refresh, kept for <see cref="WaitForTagCloudRefreshAsync"/>.</summary>
+    private Task _lastTagCloudRefresh = Task.CompletedTask;
+
+    /// <summary>Raised by every tag-cloud refresh as it starts: its number.</summary>
+    private int _tagCloudRefreshGeneration;
+
+    /// <summary>
+    /// The number of the refresh whose cloud is shown. A refresh that loaded
+    /// a cloud publishes it unless a newer one already published; a refresh
+    /// that failed publishes nothing. Read and written under <see cref="_publishLock"/>.
+    /// </summary>
+    private int _tagCloudPublished;
+
+    /// <summary>
+    /// The number of the newest refresh that failed and said so. Only a newer
+    /// successful refresh clears that message. Under <see cref="_publishLock"/>.
+    /// </summary>
+    private int _tagCloudFailed;
+
+    private const string TagCloudUnavailableMessage = "Tag cloud unavailable — the tag index could not be queried.";
+
+    /// <summary>
+    /// Waits for the tag-cloud refresh the drawer last started. Intended for
+    /// test support, like <see cref="WaitForSortingAsync"/>.
+    /// </summary>
+    internal Task WaitForTagCloudRefreshAsync() => _lastTagCloudRefresh;
 
     [RelayCommand]
     private async Task BuildTagIndexAsync()
@@ -969,13 +1032,16 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     {
         if (string.IsNullOrEmpty(tagName)) return;
 
-        if (!ActiveTagFilters.Remove(tagName))
-            ActiveTagFilters.Add(tagName);
+        lock (_publishLock)
+        {
+            if (!ActiveTagFilters.Remove(tagName))
+                ActiveTagFilters.Add(tagName);
 
-        // The full list, not the filtered TagCloud view — a chip toggled and
-        // then hidden by the tag filter box must not come back stale.
-        foreach (var entry in _allTagCloudEntries)
-            entry.IsActive = ActiveTagFilters.Contains(entry.Name);
+            // The full list, not the filtered TagCloud view — a chip toggled and
+            // then hidden by the tag filter box must not come back stale.
+            foreach (var entry in _allTagCloudEntries)
+                entry.IsActive = ActiveTagFilters.Contains(entry.Name);
+        }
 
         OnPropertyChanged(nameof(HasActiveTagFilters));
         ApplySortingAndGrouping();
@@ -984,9 +1050,12 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     [RelayCommand]
     private void ClearTagFilters()
     {
-        ActiveTagFilters.Clear();
-        foreach (var entry in _allTagCloudEntries)
-            entry.IsActive = false;
+        lock (_publishLock)
+        {
+            ActiveTagFilters.Clear();
+            foreach (var entry in _allTagCloudEntries)
+                entry.IsActive = false;
+        }
 
         // "Clear filters" has to clear all of them. The NSFW mode filters on
         // its own, so leaving it set would hide the active-filter strip while
@@ -1012,6 +1081,13 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     {
         if (_tagIndexService is null) return;
 
+        // Numbered in start order: the drawer's refresh runs without being
+        // awaited, so a build's later refresh can finish first, and the older
+        // one must not put the pre-build cloud back (#686). Only a refresh
+        // that loaded a cloud counts as published: a newer one that failed
+        // must not throw away an older one that worked.
+        var refresh = Interlocked.Increment(ref _tagCloudRefreshGeneration);
+
         // Guarded here (not only at call sites): ToggleAdvancedSearch invokes
         // this fire-and-forget, so an escaping SqliteException would fault an
         // unobserved task — the drawer then opens with an empty cloud that is
@@ -1020,22 +1096,46 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
         try
         {
             var cloud = await Task.Run(() => _tagIndexService.GetTagCloudAsync());
-            var activeNames = ActiveTagFilters.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            _allTagCloudEntries.Clear();
-            _allTagCloudEntries.AddRange(
-                cloud.Select(t => new TagCloudEntryViewModel(t.Name, t.Count) { IsActive = activeNames.Contains(t.Name) }));
-            // Fresh entries default ScopedCount to the global count; bring
-            // them in line with the last completed filter pass so a chip
-            // never shows a global number the current view scope can't serve.
-            if (_lastScopedTagCounts is not null)
-                ApplyScopedTagCounts(_lastScopedTagCounts);
-            ApplyTagCloudSearch();
-            OnPropertyChanged(nameof(TagCloudHeader));
+
+            // The entry list and the scoped counts are shared with the filter
+            // pass's publish, so this runs under the same lock (see _publishLock).
+            lock (_publishLock)
+            {
+                if (refresh < _tagCloudPublished)
+                    return;
+
+                _tagCloudPublished = refresh;
+                // Cleared only by a refresh newer than the last one that
+                // failed: an older cloud may still be shown, but it must not
+                // hide that the newest query failed.
+                if (refresh > _tagCloudFailed && StatusMessage == TagCloudUnavailableMessage)
+                    StatusMessage = null;
+
+                var activeNames = ActiveTagFilters.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                _allTagCloudEntries.Clear();
+                _allTagCloudEntries.AddRange(
+                    cloud.Select(t => new TagCloudEntryViewModel(t.Name, t.Count) { IsActive = activeNames.Contains(t.Name) }));
+                // Fresh entries default ScopedCount to the global count; bring
+                // them in line with the last completed filter pass so a chip
+                // never shows a global number the current view scope can't serve.
+                if (_lastScopedTagCounts is not null)
+                    ApplyScopedTagCounts(_lastScopedTagCounts);
+                ApplyTagCloudSearch();
+                OnPropertyChanged(nameof(TagCloudHeader));
+            }
         }
         catch (Exception ex)
         {
             Logger.Warning(ex, "Failed to load the tag cloud");
-            StatusMessage = "Tag cloud unavailable — the tag index could not be queried.";
+            lock (_publishLock)
+            {
+                // Said only when no newer refresh has published a cloud since.
+                if (refresh >= _tagCloudPublished)
+                {
+                    _tagCloudFailed = Math.Max(_tagCloudFailed, refresh);
+                    StatusMessage = TagCloudUnavailableMessage;
+                }
+            }
         }
     }
 
@@ -1079,9 +1179,11 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
 
     private void InvalidateTagSearchCache()
     {
-        _tagSearchCacheKey = null;
-        _cachedTagFilterMatches = null;
-        _cachedKnownNsfwPaths = null;
+        lock (_publishLock)
+        {
+            _tagSearchMemoVersion++;
+            _tagSearchMemo = null;
+        }
     }
 
     [RelayCommand]
@@ -1670,7 +1772,10 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
             try
             {
                 var cacheKey = string.Join("\u0001", ActiveTagFilters) + "\u0002" + nsfwFilter;
-                if (!string.Equals(cacheKey, _tagSearchCacheKey, StringComparison.OrdinalIgnoreCase))
+                var memoVersion = Volatile.Read(ref _tagSearchMemoVersion);
+                var memo = _tagSearchMemo;
+                if (memo is null || memo.Version != memoVersion
+                    || !string.Equals(cacheKey, memo.Key, StringComparison.OrdinalIgnoreCase))
                 {
                     HashSet<string>? tagMatches = null;
                     HashSet<string>? nsfwPaths = null;
@@ -1688,13 +1793,23 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
                         nsfwPaths = nsfw.Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
                     }
 
-                    _cachedTagFilterMatches = tagMatches;
-                    _cachedKnownNsfwPaths = nsfwPaths;
-                    _tagSearchCacheKey = cacheKey;
+                    // Stamped with the version read BEFORE the lookup: if the
+                    // index changed while it ran, this memo is already stale
+                    // and the next pass misses it instead of reusing it.
+                    // Stored only while still current, so it cannot push out
+                    // the memo of a newer pass that ran after the invalidation.
+                    // Check and store under the lock InvalidateTagSearchCache
+                    // takes, so no invalidation lands between the two.
+                    memo = new TagSearchMemo(cacheKey, memoVersion, tagMatches, nsfwPaths);
+                    lock (_publishLock)
+                    {
+                        if (memoVersion == _tagSearchMemoVersion)
+                            _tagSearchMemo = memo;
+                    }
                 }
 
-                tagMatchPaths = _cachedTagFilterMatches;
-                knownNsfwPaths = _cachedKnownNsfwPaths;
+                tagMatchPaths = memo.TagMatches;
+                knownNsfwPaths = memo.KnownNsfwPaths;
             }
             catch (Exception ex)
             {
@@ -1702,11 +1817,11 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
                 // must not silently show everything: the previous fail-open
                 // shape re-rendered every NSFW image while the "Filtered by:"
                 // strip still claimed Hide NSFW was on. An empty grid plus a
-                // status message is recoverable; that is not.
+                // status message is recoverable; that is not. The status text
+                // and the memo reset happen at publish, so a pass a newer one
+                // has already replaced cannot post its failure over it.
                 Logger.Warning(ex, "Tag search failed; hiding results because a tag/NSFW filter is active");
-                StatusMessage = "Tag filter unavailable — the tag index could not be queried. Clear filters to show all images.";
                 tagFilterFailed = true;
-                InvalidateTagSearchCache();
             }
         }
 
@@ -1876,33 +1991,50 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
                 hasHydratedTagData ? scopedTagCounts : null, resultVideoCount);
         });
 
-        // A newer pass started while this one was querying/sorting — its
-        // results describe a filter state the UI has already moved past.
-        if (generation != Volatile.Read(ref _sortGeneration))
-            return;
+        lock (_publishLock)
+        {
+            // A newer pass started while this one was querying/sorting — its
+            // results describe a filter state the UI has already moved past.
+            if (generation != Volatile.Read(ref _sortGeneration))
+                return;
 
-        // Raised once here, when the new counts land — not on the count's
-        // own change (a second refresh, and none for the same total with a
-        // different mix) nor on the Show switch (the old counts under the
-        // new wording).
-        _filteredVideoCount = videoCount;
-        FilteredMatchCount = sortedList.Count;
-        OnPropertyChanged(nameof(FilteredMatchCountText));
-        _lastTagFilterFailed = tagFilterFailed;
-        _tagMatchesHiddenByOtherFilters = hiddenTagMatches;
-        _videosHiddenByOtherFilters = hiddenVideos;
-        OnPropertyChanged(nameof(HasHiddenTagMatches));
-        OnPropertyChanged(nameof(HiddenTagMatchesText));
-        OnPropertyChanged(nameof(CanRevealHiddenMatches));
+            if (tagFilterFailed)
+            {
+                StatusMessage = TagFilterUnavailableMessage;
+                InvalidateTagSearchCache();
+            }
+            else if (StatusMessage == TagFilterUnavailableMessage)
+            {
+                // The index answered again (or no tag filter is active any
+                // more), so the failure text no longer describes the grid.
+                // It may have been written over the cloud's own failure: if
+                // the newest cloud refresh failed, that text comes back.
+                StatusMessage = _tagCloudFailed > _tagCloudPublished ? TagCloudUnavailableMessage : null;
+            }
 
-        _lastScopedTagCounts = scopedCounts;
-        ApplyScopedTagCounts(scopedCounts);
-        // Scoped counts decide chip VISIBILITY now (zero-scoped chips are
-        // hidden), so the published cloud must be refreshed with them.
-        ApplyTagCloudSearch();
+            // Raised once here, when the new counts land — not on the count's
+            // own change (a second refresh, and none for the same total with a
+            // different mix) nor on the Show switch (the old counts under the
+            // new wording).
+            _filteredVideoCount = videoCount;
+            FilteredMatchCount = sortedList.Count;
+            OnPropertyChanged(nameof(FilteredMatchCountText));
+            _lastTagFilterFailed = tagFilterFailed;
+            _tagMatchesHiddenByOtherFilters = hiddenTagMatches;
+            _videosHiddenByOtherFilters = hiddenVideos;
+            OnPropertyChanged(nameof(HasHiddenTagMatches));
+            OnPropertyChanged(nameof(HiddenTagMatchesText));
+            OnPropertyChanged(nameof(CanRevealHiddenMatches));
 
-        // Back on the original context (UI thread) — apply results directly
-        ApplySortedResults(sortedList, groups);
+            _lastScopedTagCounts = scopedCounts;
+            ApplyScopedTagCounts(scopedCounts);
+            // Scoped counts decide chip VISIBILITY now (zero-scoped chips are
+            // hidden), so the published cloud must be refreshed with them.
+            ApplyTagCloudSearch();
+
+            // Back on the original context (UI thread) — apply results directly
+            ApplySortedResults(sortedList, groups);
+        }
     }
 
     /// <summary>
