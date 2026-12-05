@@ -1046,6 +1046,7 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
         }
 
         int success = 0, fail = 0;
+        string? firstError = null;
 
         foreach (var link in linksToDownload)
         {
@@ -1070,12 +1071,24 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
                 TryRenameToConfiguredName(link.Url, destination, model.Name);
             }
 
+            // The tally keeps only counts: each file's reason and warning go to the log here, and the
+            // first reason into the model's message.
+            if (result.Outcome == FileDownloadOutcome.Failed)
+            {
+                Logger.Warning("Download of {Url} for {Name} failed: {Error}", link.Url, model.Name, result.ErrorMessage);
+                if (string.IsNullOrWhiteSpace(firstError))
+                    firstError = result.ErrorMessage;
+            }
+
+            if (!string.IsNullOrWhiteSpace(result.Warning))
+                Logger.Warning("Download of {Url} for {Name}: {Warning}", link.Url, model.Name, result.Warning);
+
             var (linkSuccess, linkFail) = TallyDownload(result);
             success += linkSuccess;
             fail += linkFail;
         }
 
-        ReportMultiFileDownloadResult(progress, model.Id, model.Name, success, fail);
+        ReportMultiFileDownloadResult(progress, model.Id, model.Name, success, fail, firstError);
         return (success, fail);
     }
 
@@ -1186,6 +1199,19 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
             : $"{message} ({result.Warning})";
     }
 
+    /// <summary>
+    /// Message for a model assembled from several links. A failure names the first failed file's
+    /// reason, so the user reads why and not only how many.
+    /// </summary>
+    internal static string DescribeMultiFileDownload(string name, int success, int fail, string? firstError)
+        => fail > 0
+            ? string.IsNullOrWhiteSpace(firstError)
+                ? $"Failed to download {fail} file(s) for {name}"
+                : $"Failed to download {fail} file(s) for {name}: {firstError}"
+            : success > 0
+                ? $"Downloaded {name}"
+                : $"Skipped {name}";
+
     private static void ReportDownloadResult(
         IProgress<WorkloadInstallProgress>? progress, Guid id, string name, FileDownloadResult result)
     {
@@ -1205,19 +1231,13 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
     /// wholesale is reported as skipped, not as a successful download.
     /// </summary>
     private static void ReportMultiFileDownloadResult(
-        IProgress<WorkloadInstallProgress>? progress, Guid id, string name, int success, int fail)
+        IProgress<WorkloadInstallProgress>? progress, Guid id, string name, int success, int fail, string? firstError)
     {
-        var message = fail > 0
-            ? $"Failed to download {fail} file(s) for {name}"
-            : success > 0
-                ? $"Downloaded {name}"
-                : $"Skipped {name}";
-
         progress?.Report(new WorkloadInstallProgress
         {
             ItemId = id,
             ItemName = name,
-            Message = message,
+            Message = DescribeMultiFileDownload(name, success, fail, firstError),
             IsSuccess = fail == 0 && success > 0,
             IsFailed = fail > 0
         });
