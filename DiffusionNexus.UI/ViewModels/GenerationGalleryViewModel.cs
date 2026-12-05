@@ -74,7 +74,17 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     /// </summary>
     private TagSearchMemo? _tagSearchMemo;
 
-    private sealed record TagSearchMemo(string Key, HashSet<string>? TagMatches, HashSet<string>? KnownNsfwPaths);
+    /// <summary>
+    /// Raised by every <see cref="InvalidateTagSearchCache"/>. A pass records
+    /// the value before it queries and stamps its memo with it; a memo whose
+    /// stamp is not current is a miss. Without the stamp, a lookup that was
+    /// still running when the index changed wrote its pre-change answer back
+    /// after the invalidation, and the next pass with the same filters (a sort
+    /// change, a keystroke) showed it (#686).
+    /// </summary>
+    private int _tagSearchMemoVersion;
+
+    private sealed record TagSearchMemo(string Key, int Version, HashSet<string>? TagMatches, HashSet<string>? KnownNsfwPaths);
 
     /// <summary>
     /// Cancels the running index build. Non-null only for the duration of one
@@ -756,9 +766,21 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
         IsAdvancedSearchOpen = !IsAdvancedSearchOpen;
         if (IsAdvancedSearchOpen)
         {
-            _ = RefreshTagCloudAsync();
+            _lastTagCloudRefresh = RefreshTagCloudAsync();
         }
     }
+
+    /// <summary>The drawer's fire-and-forget tag-cloud refresh, kept for <see cref="WaitForTagCloudRefreshAsync"/>.</summary>
+    private Task _lastTagCloudRefresh = Task.CompletedTask;
+
+    /// <summary>Raised by every tag-cloud refresh; only the newest one publishes.</summary>
+    private int _tagCloudRefreshGeneration;
+
+    /// <summary>
+    /// Waits for the tag-cloud refresh the drawer last started. Intended for
+    /// test support, like <see cref="WaitForSortingAsync"/>.
+    /// </summary>
+    internal Task WaitForTagCloudRefreshAsync() => _lastTagCloudRefresh;
 
     [RelayCommand]
     private async Task BuildTagIndexAsync()
@@ -1031,25 +1053,40 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
         // unobserved task — the drawer then opens with an empty cloud that is
         // indistinguishable from "no index yet" and nothing reaches the log
         // until some later GC.
+        // Stamped like a filter pass: the drawer's refresh runs without being
+        // awaited, so a build's later refresh can finish first, and the older
+        // one must not put the pre-build cloud back (#686).
+        var refresh = Interlocked.Increment(ref _tagCloudRefreshGeneration);
+
         try
         {
             var cloud = await Task.Run(() => _tagIndexService.GetTagCloudAsync());
-            var activeNames = ActiveTagFilters.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            _allTagCloudEntries.Clear();
-            _allTagCloudEntries.AddRange(
-                cloud.Select(t => new TagCloudEntryViewModel(t.Name, t.Count) { IsActive = activeNames.Contains(t.Name) }));
-            // Fresh entries default ScopedCount to the global count; bring
-            // them in line with the last completed filter pass so a chip
-            // never shows a global number the current view scope can't serve.
-            if (_lastScopedTagCounts is not null)
-                ApplyScopedTagCounts(_lastScopedTagCounts);
-            ApplyTagCloudSearch();
-            OnPropertyChanged(nameof(TagCloudHeader));
+
+            // The entry list and the scoped counts are shared with the filter
+            // pass's publish, so this runs under the same lock (see _publishLock).
+            lock (_publishLock)
+            {
+                if (refresh != Volatile.Read(ref _tagCloudRefreshGeneration))
+                    return;
+
+                var activeNames = ActiveTagFilters.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                _allTagCloudEntries.Clear();
+                _allTagCloudEntries.AddRange(
+                    cloud.Select(t => new TagCloudEntryViewModel(t.Name, t.Count) { IsActive = activeNames.Contains(t.Name) }));
+                // Fresh entries default ScopedCount to the global count; bring
+                // them in line with the last completed filter pass so a chip
+                // never shows a global number the current view scope can't serve.
+                if (_lastScopedTagCounts is not null)
+                    ApplyScopedTagCounts(_lastScopedTagCounts);
+                ApplyTagCloudSearch();
+                OnPropertyChanged(nameof(TagCloudHeader));
+            }
         }
         catch (Exception ex)
         {
             Logger.Warning(ex, "Failed to load the tag cloud");
-            StatusMessage = "Tag cloud unavailable — the tag index could not be queried.";
+            if (refresh == Volatile.Read(ref _tagCloudRefreshGeneration))
+                StatusMessage = "Tag cloud unavailable — the tag index could not be queried.";
         }
     }
 
@@ -1093,6 +1130,7 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
 
     private void InvalidateTagSearchCache()
     {
+        Interlocked.Increment(ref _tagSearchMemoVersion);
         _tagSearchMemo = null;
     }
 
@@ -1682,8 +1720,10 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
             try
             {
                 var cacheKey = string.Join("\u0001", ActiveTagFilters) + "\u0002" + nsfwFilter;
+                var memoVersion = Volatile.Read(ref _tagSearchMemoVersion);
                 var memo = _tagSearchMemo;
-                if (memo is null || !string.Equals(cacheKey, memo.Key, StringComparison.OrdinalIgnoreCase))
+                if (memo is null || memo.Version != memoVersion
+                    || !string.Equals(cacheKey, memo.Key, StringComparison.OrdinalIgnoreCase))
                 {
                     HashSet<string>? tagMatches = null;
                     HashSet<string>? nsfwPaths = null;
@@ -1701,7 +1741,10 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
                         nsfwPaths = nsfw.Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
                     }
 
-                    memo = new TagSearchMemo(cacheKey, tagMatches, nsfwPaths);
+                    // Stamped with the version read BEFORE the lookup: if the
+                    // index changed while it ran, this memo is already stale
+                    // and the next pass misses it instead of reusing it.
+                    memo = new TagSearchMemo(cacheKey, memoVersion, tagMatches, nsfwPaths);
                     _tagSearchMemo = memo;
                 }
 
@@ -1714,11 +1757,11 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
                 // must not silently show everything: the previous fail-open
                 // shape re-rendered every NSFW image while the "Filtered by:"
                 // strip still claimed Hide NSFW was on. An empty grid plus a
-                // status message is recoverable; that is not.
+                // status message is recoverable; that is not. The status text
+                // and the memo reset happen at publish, so a pass a newer one
+                // has already replaced cannot post its failure over it.
                 Logger.Warning(ex, "Tag search failed; hiding results because a tag/NSFW filter is active");
-                StatusMessage = "Tag filter unavailable — the tag index could not be queried. Clear filters to show all images.";
                 tagFilterFailed = true;
-                InvalidateTagSearchCache();
             }
         }
 
@@ -1894,6 +1937,12 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
             // results describe a filter state the UI has already moved past.
             if (generation != Volatile.Read(ref _sortGeneration))
                 return;
+
+            if (tagFilterFailed)
+            {
+                StatusMessage = "Tag filter unavailable — the tag index could not be queried. Clear filters to show all images.";
+                InvalidateTagSearchCache();
+            }
 
             // Raised once here, when the new counts land — not on the count's
             // own change (a second refresh, and none for the same total with a

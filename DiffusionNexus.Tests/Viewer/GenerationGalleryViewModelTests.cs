@@ -1789,6 +1789,81 @@ public class GenerationGalleryViewModelTests : IDisposable
     }
 
     [Fact]
+    public async Task TagCloud_ASlowRefreshFromBeforeABuild_DoesNotReplaceTheNewerCloud()
+    {
+        // #686: opening the drawer starts a tag-cloud refresh without waiting
+        // for it. If a build finishes and refreshes the cloud first, the
+        // drawer's older refresh must not put the pre-build cloud back.
+        var galleryPath = CreateTempDirectory();
+        File.WriteAllText(Path.Combine(galleryPath, "a.png"), "test");
+
+        var slowCloud = new TaskCompletionSource<IReadOnlyList<TagFrequency>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mockTagIndex = BuildableTagIndex(new TagIndexBuildResult(1, 0, 0, 0));
+        mockTagIndex.SetupSequence(t => t.GetTagCloudAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(slowCloud.Task)
+            .ReturnsAsync(new[] { new TagFrequency("dog", 1) });
+
+        var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
+        await viewModel.LoadMediaCommand.ExecuteAsync(null);
+
+        viewModel.ToggleAdvancedSearchCommand.Execute(null);
+        var staleRefresh = viewModel.WaitForTagCloudRefreshAsync();
+
+        await viewModel.BuildTagIndexCommand.ExecuteAsync(null);
+        viewModel.TagCloud.Select(t => t.Name).Should().Equal("dog");
+
+        slowCloud.SetResult(new[] { new TagFrequency("cat", 1) });
+        await staleRefresh;
+
+        viewModel.TagCloud.Select(t => t.Name).Should().Equal(new[] { "dog" },
+            "the build's newer cloud must survive the drawer's older refresh finishing last");
+    }
+
+    [Fact]
+    public async Task TagSearchMemo_ASlowLookupFromBeforeARebuild_IsNotReusedAfterIt()
+    {
+        // #686: a pass whose tag-index lookup was still running when a build
+        // changed the index must not leave its pre-build answer in the memo.
+        // Order: the Hide NSFW pass asks which files are NSFW and waits; a
+        // build finishes and its pass gets the new answer; the slow lookup
+        // then returns the old answer; a later pass with the same filters
+        // (a sort change) must use the new answer, not the old one.
+        var galleryPath = CreateTempDirectory();
+        var first = Path.Combine(galleryPath, "a.png");
+        var second = Path.Combine(galleryPath, "b.png");
+        File.WriteAllText(first, "test");
+        File.WriteAllText(second, "test");
+
+        var slowLookup = new TaskCompletionSource<IReadOnlyList<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mockTagIndex = BuildableTagIndex(new TagIndexBuildResult(2, 0, 0, 0));
+        mockTagIndex.SetupSequence(t => t.SearchAsync(It.IsAny<IReadOnlyList<string>>(), It.IsAny<NsfwFilterMode>(), It.IsAny<CancellationToken>()))
+            .Returns(slowLookup.Task)
+            .ReturnsAsync(new[] { second })
+            .ReturnsAsync(new[] { second });
+
+        var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
+        await viewModel.LoadMediaCommand.ExecuteAsync(null);
+        viewModel.SelectedDateFilter = "All Time";
+        await viewModel.WaitForSortingAsync();
+
+        viewModel.SetNsfwFilterCommand.Execute(nameof(NsfwFilterMode.HideNsfw));
+        var stalePass = viewModel.WaitForSortingAsync();
+
+        await viewModel.BuildTagIndexCommand.ExecuteAsync(null);
+        await viewModel.WaitForSortingAsync();
+        viewModel.MediaItems.Select(i => Path.GetFileName(i.FilePath)).Should().Equal("a.png");
+
+        slowLookup.SetResult(new[] { first });
+        await stalePass;
+
+        viewModel.SelectedSortOption = "Name";
+        await viewModel.WaitForSortingAsync();
+
+        viewModel.MediaItems.Select(i => Path.GetFileName(i.FilePath)).Should().Equal(new[] { "a.png" },
+            "after the build only b.png is NSFW; the old answer (a.png) must not come back from the memo");
+    }
+
+    [Fact]
     public async Task TagCloud_DropsChipsTheCurrentViewCannotServe_UnlessTheyAreActive()
     {
         // User request: a "tag (0/400)" chip only ever clicks into an empty
