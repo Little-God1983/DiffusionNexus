@@ -67,10 +67,14 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     /// which alter tag inputs — so without this each keystroke re-issued the
     /// full correlated-EXISTS SQLite query. Invalidated whenever the
     /// underlying index data changes (build, prune).
+    /// One immutable record in one field, so a pass reads or replaces key and
+    /// results together: off the UI thread (the unit tests) two passes can
+    /// run this part at the same time, and three separate fields let one pass
+    /// read the other's results under its own key (#686).
     /// </summary>
-    private string? _tagSearchCacheKey;
-    private HashSet<string>? _cachedTagFilterMatches;
-    private HashSet<string>? _cachedKnownNsfwPaths;
+    private TagSearchMemo? _tagSearchMemo;
+
+    private sealed record TagSearchMemo(string Key, HashSet<string>? TagMatches, HashSet<string>? KnownNsfwPaths);
 
     /// <summary>
     /// Cancels the running index build. Non-null only for the duration of one
@@ -1089,9 +1093,7 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
 
     private void InvalidateTagSearchCache()
     {
-        _tagSearchCacheKey = null;
-        _cachedTagFilterMatches = null;
-        _cachedKnownNsfwPaths = null;
+        _tagSearchMemo = null;
     }
 
     [RelayCommand]
@@ -1680,7 +1682,8 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
             try
             {
                 var cacheKey = string.Join("\u0001", ActiveTagFilters) + "\u0002" + nsfwFilter;
-                if (!string.Equals(cacheKey, _tagSearchCacheKey, StringComparison.OrdinalIgnoreCase))
+                var memo = _tagSearchMemo;
+                if (memo is null || !string.Equals(cacheKey, memo.Key, StringComparison.OrdinalIgnoreCase))
                 {
                     HashSet<string>? tagMatches = null;
                     HashSet<string>? nsfwPaths = null;
@@ -1698,13 +1701,12 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
                         nsfwPaths = nsfw.Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
                     }
 
-                    _cachedTagFilterMatches = tagMatches;
-                    _cachedKnownNsfwPaths = nsfwPaths;
-                    _tagSearchCacheKey = cacheKey;
+                    memo = new TagSearchMemo(cacheKey, tagMatches, nsfwPaths);
+                    _tagSearchMemo = memo;
                 }
 
-                tagMatchPaths = _cachedTagFilterMatches;
-                knownNsfwPaths = _cachedKnownNsfwPaths;
+                tagMatchPaths = memo.TagMatches;
+                knownNsfwPaths = memo.KnownNsfwPaths;
             }
             catch (Exception ex)
             {
