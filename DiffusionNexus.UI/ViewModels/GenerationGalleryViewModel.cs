@@ -57,6 +57,10 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     /// tests) two passes resume on two pool threads, and an older pass that
     /// passed its check could otherwise publish over a newer one that started
     /// and finished in between (#686).
+    /// It also guards the tag-cloud entry list and <see cref="ActiveTagFilters"/>,
+    /// which the cloud refresh reads while the chip commands change them.
+    /// Change and property notifications are raised while it is held, so a
+    /// handler must never wait on other work that needs it.
     /// </summary>
     private readonly object _publishLock = new();
 
@@ -421,7 +425,11 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     [ObservableProperty]
     private string? _tagCloudSearchText;
 
-    partial void OnTagCloudSearchTextChanged(string? value) => ApplyTagCloudSearch();
+    partial void OnTagCloudSearchTextChanged(string? value)
+    {
+        lock (_publishLock)
+            ApplyTagCloudSearch();
+    }
 
     public ObservableCollection<string> ActiveTagFilters { get; } = [];
 
@@ -1024,13 +1032,16 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     {
         if (string.IsNullOrEmpty(tagName)) return;
 
-        if (!ActiveTagFilters.Remove(tagName))
-            ActiveTagFilters.Add(tagName);
+        lock (_publishLock)
+        {
+            if (!ActiveTagFilters.Remove(tagName))
+                ActiveTagFilters.Add(tagName);
 
-        // The full list, not the filtered TagCloud view — a chip toggled and
-        // then hidden by the tag filter box must not come back stale.
-        foreach (var entry in _allTagCloudEntries)
-            entry.IsActive = ActiveTagFilters.Contains(entry.Name);
+            // The full list, not the filtered TagCloud view — a chip toggled and
+            // then hidden by the tag filter box must not come back stale.
+            foreach (var entry in _allTagCloudEntries)
+                entry.IsActive = ActiveTagFilters.Contains(entry.Name);
+        }
 
         OnPropertyChanged(nameof(HasActiveTagFilters));
         ApplySortingAndGrouping();
@@ -1039,9 +1050,12 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     [RelayCommand]
     private void ClearTagFilters()
     {
-        ActiveTagFilters.Clear();
-        foreach (var entry in _allTagCloudEntries)
-            entry.IsActive = false;
+        lock (_publishLock)
+        {
+            ActiveTagFilters.Clear();
+            foreach (var entry in _allTagCloudEntries)
+                entry.IsActive = false;
+        }
 
         // "Clear filters" has to clear all of them. The NSFW mode filters on
         // its own, so leaving it set would hide the active-filter strip while
@@ -1993,7 +2007,9 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
             {
                 // The index answered again (or no tag filter is active any
                 // more), so the failure text no longer describes the grid.
-                StatusMessage = null;
+                // It may have been written over the cloud's own failure: if
+                // the newest cloud refresh failed, that text comes back.
+                StatusMessage = _tagCloudFailed > _tagCloudPublished ? TagCloudUnavailableMessage : null;
             }
 
             // Raised once here, when the new counts land — not on the count's

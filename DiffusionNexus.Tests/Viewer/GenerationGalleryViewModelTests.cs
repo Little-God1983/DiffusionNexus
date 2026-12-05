@@ -540,6 +540,45 @@ public class GenerationGalleryViewModelTests : IDisposable
     }
 
     [Fact]
+    public async Task FailedTagQuery_ClearingItsMessage_BringsBackTheTagCloudsFailure()
+    {
+        // #686 review: the newest tag-cloud refresh failed, then a filter pass
+        // failed and wrote its own text over the cloud's. When the next pass
+        // worked it cleared the status completely, and the drawer showed an
+        // old (here: empty) cloud with nothing saying its refresh had failed.
+        var galleryPath = CreateTempDirectory();
+        var image = Path.Combine(galleryPath, "still.png");
+        File.WriteAllText(image, "test");
+
+        var mockTagIndex = new Mock<ITagIndexService>();
+        mockTagIndex.Setup(t => t.GetTagCloudAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("index locked"));
+        mockTagIndex.SetupSequence(t => t.SearchAsync(It.IsAny<IReadOnlyList<string>>(), It.IsAny<NsfwFilterMode>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("index locked"))
+            .ReturnsAsync(new[] { image });
+
+        var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
+        await viewModel.LoadMediaCommand.ExecuteAsync(null);
+        viewModel.SelectedDateFilter = "All Time";
+        await viewModel.WaitForSortingAsync();
+
+        viewModel.ToggleAdvancedSearchCommand.Execute(null);
+        await viewModel.WaitForTagCloudRefreshAsync();
+        viewModel.StatusMessage.Should().Contain("Tag cloud unavailable", "precondition: the cloud refresh failed");
+
+        viewModel.ToggleTagFilterCommand.Execute("dog");
+        await viewModel.WaitForSortingAsync();
+        viewModel.StatusMessage.Should().Contain("Tag filter unavailable", "precondition: the filter query failed");
+
+        viewModel.SelectedSortOption = "Name";
+        await viewModel.WaitForSortingAsync();
+
+        viewModel.MediaItems.Should().ContainSingle();
+        viewModel.StatusMessage.Should().Contain("Tag cloud unavailable",
+            "the filter works again, but the newest cloud refresh still failed");
+    }
+
+    [Fact]
     public async Task FailedTagQuery_GetsItsOwnEmptyState_NotTagIndexingAdvice()
     {
         // A failed tag-index query empties the grid on purpose (fail closed).

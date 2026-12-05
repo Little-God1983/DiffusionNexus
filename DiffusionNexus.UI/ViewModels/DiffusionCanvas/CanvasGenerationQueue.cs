@@ -219,13 +219,13 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
     /// worker either carrying on or stopped, never between the two: stopped-but-flagged made that
     /// Enqueue start no worker, so its batch never ran, and a worker still reading
     /// <see cref="Batches"/> raced the Add (#686). A batch dropped from another batch's completion is
-    /// completed by <see cref="Drop"/>, which puts the queue to rest first when nothing is left.
+    /// completed by <see cref="DropAll"/>, which puts the queue to rest first when nothing is left.
     /// </remarks>
     private async Task PumpAsync()
     {
         while (true)
         {
-            // Completing the previous batch's task can drop or clear the next one inline. Drop has then
+            // Completing the previous batch's task can drop or clear the next one inline. DropAll has then
             // put the queue to rest already; this only covers a path that left it busy.
             if (Batches.Count == 0)
             {
@@ -376,12 +376,10 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
 
     private void ClearQueued()
     {
-        var queued = Batches.Where(b => !ReferenceEquals(b, _running)).ToList();
-        foreach (var batch in queued)
-            Drop(batch);
+        var dropped = DropAll(Batches.Where(b => !ReferenceEquals(b, _running)).ToList());
 
-        if (queued.Count > 0)
-            Trace($"Cleared the queue: {queued.Count} batch(es) removed.");
+        if (dropped.Count > 0)
+            Trace($"Cleared the queue: {dropped.Count} batch(es) removed.");
     }
 
     /// <summary>
@@ -394,11 +392,8 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
             .Where(b => !ReferenceEquals(b, _running) && b.Work?.PendingImages is { } pending && pending() == 0)
             .ToList();
 
-        foreach (var batch in empty)
-        {
-            if (Drop(batch))
-                Trace($"Batch #{batch.Number} left the queue: every one of its slots was discarded.");
-        }
+        foreach (var batch in DropAll(empty))
+            Trace($"Batch #{batch.Number} left the queue: every one of its slots was discarded.");
 
         RaiseReadout();
     }
@@ -420,21 +415,33 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
         CancelRunning();
     }
 
-    private bool Drop(CanvasQueuedBatchViewModel batch)
+    private bool Drop(CanvasQueuedBatchViewModel batch) => DropAll([batch]).Count > 0;
+
+    /// <summary>
+    /// Takes the batches out of the queue (the running one stays) and returns the ones it took.
+    /// Every batch leaves before any of their tasks completes: whoever awaits one then finds the
+    /// queue as it will stay, not with the next dropped batch still listed.
+    /// </summary>
+    private List<CanvasQueuedBatchViewModel> DropAll(IReadOnlyList<CanvasQueuedBatchViewModel> batches)
     {
-        if (ReferenceEquals(batch, _running) || !Batches.Remove(batch))
-            return false;
+        var dropped = batches.Where(b => !ReferenceEquals(b, _running) && Batches.Remove(b)).ToList();
+        if (dropped.Count == 0)
+            return dropped;
 
         // Nothing running and nothing left: this happens between two batches, when the one that
-        // just ended had this one waiting behind it. Rest now, before this batch's task completes,
-        // so whoever awaits it finds the queue settled (the worker's own exit then has nothing to do).
+        // just ended had these waiting behind it. Rest now, before their tasks complete, so whoever
+        // awaits one finds the queue settled (the worker's own exit then has nothing to do).
         if (_running is null && Batches.Count == 0)
             GoIdle();
 
         RaiseReadout();
-        Guard(() => batch.Work?.OnDropped?.Invoke());
-        batch.Completion.TrySetResult();
-        return true;
+        foreach (var batch in dropped)
+        {
+            Guard(() => batch.Work?.OnDropped?.Invoke());
+            batch.Completion.TrySetResult();
+        }
+
+        return dropped;
     }
 
     private void Trace(string message) => Guard(() => _trace(message));

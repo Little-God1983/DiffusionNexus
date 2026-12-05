@@ -175,6 +175,34 @@ public class CanvasGenerationQueueTests
     }
 
     [Fact]
+    public async Task ClearingSeveralWaitingBatches_EveryDroppedTaskFindsTheQueueAtRest()
+    {
+        // Batches 2 and 3 wait behind batch 1. Clearing them takes both out before either task
+        // completes, so whoever awaits batch 2 does not see batch 3 still listed and the queue busy.
+        var h = new Harness();
+        var first = h.Enqueue(h.Batch(1));
+        var second = h.Enqueue(h.Batch(2));
+        _ = h.Enqueue(h.Batch(3));
+        _ = first.ContinueWith(_ => h.Queue.ClearQueuedCommand.Execute(null),
+            TaskContinuationOptions.ExecuteSynchronously);
+        bool? busyAtSecondsCompletion = null;
+        int? countAtSecondsCompletion = null;
+        var observer = second.ContinueWith(_ =>
+        {
+            busyAtSecondsCompletion = h.Queue.IsBusy;
+            countAtSecondsCompletion = h.Queue.Batches.Count;
+        }, TaskContinuationOptions.ExecuteSynchronously);
+
+        h.Finish(1);
+        await observer;
+
+        h.Started.Should().Equal(1);
+        h.Dropped.Should().Equal(2, 3);
+        countAtSecondsCompletion.Should().Be(0, "batch 3 was cleared together with batch 2");
+        busyAtSecondsCompletion.Should().BeFalse("nothing is left to run");
+    }
+
+    [Fact]
     public async Task CancelRunning_StopsThatBatchAndTheNextOneStarts()
     {
         var h = new Harness();
