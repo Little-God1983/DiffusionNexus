@@ -22,7 +22,7 @@ Detailed conventions with code examples: the `csharp-conventions` skill
 | `DiffusionNexus.IntegrationTests` | Headless Avalonia UI tests (`[AvaloniaFact]`, `TestAppHost`), run serially. |
 | `DiffusionNexus.Inference.Sandbox` | Console scratch app, **not in the solution**. |
 
-The Installer SDK comes in as NuGet packages (`DiffusionNexus.Installer.SDK.*` 2.6.0, from GitHub
+The Installer SDK comes in as NuGet packages (`DiffusionNexus.Installer.SDK.*` 2.6.1, from GitHub
 Packages). Read its source at `E:\Repos\DiffusionNexus.Installer.SDK`, but never reference it
 as a project.
 
