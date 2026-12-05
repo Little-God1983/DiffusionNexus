@@ -212,17 +212,43 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
     /// worker behind it: every later Generate would then stage slots that never run. Each batch is run
     /// and tidied by <see cref="RunOneAsync"/>, which does not throw.
     /// </summary>
+    /// <remarks>
+    /// The batch's task completes only after the worker has settled: whether it goes on, and if not,
+    /// <see cref="_pumping"/> cleared. Whoever awaits the batch can run as soon as it completes (inline,
+    /// or in the tests on another thread), and a Generate pressed then must find the worker either
+    /// carrying on or stopped, never between the two: stopped-but-flagged made that Enqueue start no
+    /// worker, so its batch never ran, and a worker still reading <see cref="Batches"/> raced the Add
+    /// (#686).
+    /// </remarks>
     private async Task PumpAsync()
     {
-        try
+        while (true)
         {
-            // Re-checked after every batch: completing a batch's task can enqueue the next one inline.
-            while (Batches.Count > 0)
-                await RunOneAsync(Batches[0]).ConfigureAwait(true);
-        }
-        finally
-        {
-            _pumping = false;
+            // Completing the previous batch's task can drop or clear the next one inline.
+            if (Batches.Count == 0)
+            {
+                _pumping = false;
+                return;
+            }
+
+            var batch = Batches[0];
+            var more = false;
+            try
+            {
+                await RunOneAsync(batch).ConfigureAwait(true);
+                more = Batches.Count > 0;
+            }
+            finally
+            {
+                if (!more)
+                    _pumping = false;
+
+                // Last, so whoever awaits the batch sees the queue, and the worker, already settled.
+                batch.Completion.TrySetResult();
+            }
+
+            if (!more)
+                return;
         }
     }
 
@@ -277,8 +303,7 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
 
         RaiseReadout();
 
-        // Last, so whoever awaits the batch sees the queue's state already settled.
-        batch.Completion.TrySetResult();
+        // The batch's task is completed by PumpAsync, once the worker itself has settled too.
     }
 
     /// <summary>

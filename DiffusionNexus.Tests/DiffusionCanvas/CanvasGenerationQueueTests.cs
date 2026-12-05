@@ -117,6 +117,33 @@ public class CanvasGenerationQueueTests
     }
 
     [Fact]
+    public async Task TheWorkerHasStoppedBeforeTheLastBatchsTaskCompletes()
+    {
+        // #686: the worker used to signal the batch and only then check for more work and clear its
+        // flag. Whoever awaited the batch could run in that gap (in the tests, on another thread):
+        // a Generate pressed there read Batches while the worker did, and found the flag still set,
+        // so it started no worker of its own. Pressed from the completion itself, a new batch must
+        // therefore start at once, from its own Enqueue.
+        var h = new Harness();
+        var task = h.Enqueue(h.Batch(1));
+        List<int>? startedRightAfterEnqueue = null;
+        Task? second = null;
+        var observer = task.ContinueWith(_ =>
+        {
+            second = h.Enqueue(h.Batch(2));
+            startedRightAfterEnqueue = [.. h.Started];
+        }, TaskContinuationOptions.ExecuteSynchronously);
+
+        h.Finish(1);
+        await observer;
+
+        startedRightAfterEnqueue.Should().Equal(1, 2);
+        h.Finish(2);
+        await second!;
+        h.Queue.IsBusy.Should().BeFalse();
+    }
+
+    [Fact]
     public async Task CancelRunning_StopsThatBatchAndTheNextOneStarts()
     {
         var h = new Harness();
