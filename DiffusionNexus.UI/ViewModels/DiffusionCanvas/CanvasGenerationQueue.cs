@@ -213,8 +213,10 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
     /// and tidied by <see cref="RunOneAsync"/>, which does not throw.
     /// </summary>
     /// <remarks>
-    /// The batch's task completes only after the worker has settled: whether it goes on, and if not,
-    /// <see cref="_pumping"/> cleared. Whoever awaits the batch can run as soon as it completes (inline,
+    /// A batch that ran has its task completed only after the worker has settled: whether it goes on,
+    /// and if not, <see cref="_pumping"/> cleared. (A batch dropped without running is completed by
+    /// <see cref="Drop"/> at once; if that happens inline from another batch's completion, the queue is
+    /// put to rest a moment later, at the top of the next loop.) Whoever awaits the batch can run as soon as it completes (inline,
     /// or in the tests on another thread), and a Generate pressed then must find the worker either
     /// carrying on or stopped, never between the two: stopped-but-flagged made that Enqueue start no
     /// worker, so its batch never ran, and a worker still reading <see cref="Batches"/> raced the Add

@@ -777,8 +777,17 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     /// <summary>The drawer's fire-and-forget tag-cloud refresh, kept for <see cref="WaitForTagCloudRefreshAsync"/>.</summary>
     private Task _lastTagCloudRefresh = Task.CompletedTask;
 
-    /// <summary>Raised by every tag-cloud refresh; only the newest one publishes.</summary>
+    /// <summary>Raised by every tag-cloud refresh as it starts: its number.</summary>
     private int _tagCloudRefreshGeneration;
+
+    /// <summary>
+    /// The number of the refresh whose cloud is shown. A refresh that loaded
+    /// a cloud publishes it unless a newer one already published; a refresh
+    /// that failed publishes nothing. Read and written under <see cref="_publishLock"/>.
+    /// </summary>
+    private int _tagCloudPublished;
+
+    private const string TagCloudUnavailableMessage = "Tag cloud unavailable — the tag index could not be queried.";
 
     /// <summary>
     /// Waits for the tag-cloud refresh the drawer last started. Intended for
@@ -1052,16 +1061,18 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     {
         if (_tagIndexService is null) return;
 
+        // Numbered in start order: the drawer's refresh runs without being
+        // awaited, so a build's later refresh can finish first, and the older
+        // one must not put the pre-build cloud back (#686). Only a refresh
+        // that loaded a cloud counts as published: a newer one that failed
+        // must not throw away an older one that worked.
+        var refresh = Interlocked.Increment(ref _tagCloudRefreshGeneration);
+
         // Guarded here (not only at call sites): ToggleAdvancedSearch invokes
         // this fire-and-forget, so an escaping SqliteException would fault an
         // unobserved task — the drawer then opens with an empty cloud that is
         // indistinguishable from "no index yet" and nothing reaches the log
         // until some later GC.
-        // Stamped like a filter pass: the drawer's refresh runs without being
-        // awaited, so a build's later refresh can finish first, and the older
-        // one must not put the pre-build cloud back (#686).
-        var refresh = Interlocked.Increment(ref _tagCloudRefreshGeneration);
-
         try
         {
             var cloud = await Task.Run(() => _tagIndexService.GetTagCloudAsync());
@@ -1070,8 +1081,12 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
             // pass's publish, so this runs under the same lock (see _publishLock).
             lock (_publishLock)
             {
-                if (refresh != Volatile.Read(ref _tagCloudRefreshGeneration))
+                if (refresh < _tagCloudPublished)
                     return;
+
+                _tagCloudPublished = refresh;
+                if (StatusMessage == TagCloudUnavailableMessage)
+                    StatusMessage = null;
 
                 var activeNames = ActiveTagFilters.ToHashSet(StringComparer.OrdinalIgnoreCase);
                 _allTagCloudEntries.Clear();
@@ -1089,8 +1104,12 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
         catch (Exception ex)
         {
             Logger.Warning(ex, "Failed to load the tag cloud");
-            if (refresh == Volatile.Read(ref _tagCloudRefreshGeneration))
-                StatusMessage = "Tag cloud unavailable — the tag index could not be queried.";
+            lock (_publishLock)
+            {
+                // Said only when no newer refresh has published a cloud since.
+                if (refresh >= _tagCloudPublished)
+                    StatusMessage = TagCloudUnavailableMessage;
+            }
         }
     }
 

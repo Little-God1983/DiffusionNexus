@@ -1850,6 +1850,63 @@ public class GenerationGalleryViewModelTests : IDisposable
     }
 
     [Fact]
+    public async Task TagCloud_ANewerRefreshThatFails_DoesNotThrowAwayAnOlderOneThatWorked()
+    {
+        // #686 review: only a refresh that loaded a cloud may replace the
+        // one shown. The drawer's slow refresh read the index fine; the
+        // build's later refresh failed. The drawer must show the good cloud.
+        var galleryPath = CreateTempDirectory();
+        File.WriteAllText(Path.Combine(galleryPath, "a.png"), "test");
+
+        var slowCloud = new TaskCompletionSource<IReadOnlyList<TagFrequency>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mockTagIndex = BuildableTagIndex(new TagIndexBuildResult(1, 0, 0, 0));
+        mockTagIndex.SetupSequence(t => t.GetTagCloudAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(slowCloud.Task)
+            .ThrowsAsync(new InvalidOperationException("index locked"));
+
+        var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
+        await viewModel.LoadMediaCommand.ExecuteAsync(null);
+
+        viewModel.ToggleAdvancedSearchCommand.Execute(null);
+        var slowRefresh = viewModel.WaitForTagCloudRefreshAsync();
+        await viewModel.BuildTagIndexCommand.ExecuteAsync(null);
+
+        slowCloud.SetResult(new[] { new TagFrequency("dog", 1) });
+        await slowRefresh;
+
+        viewModel.TagCloud.Select(t => t.Name).Should().Equal(new[] { "dog" },
+            "the older refresh read the index fine and nothing newer replaced it");
+    }
+
+    [Fact]
+    public async Task TagCloud_ItsFailureMessageClearsOnceARefreshWorks()
+    {
+        // #686 review: "Tag cloud unavailable" stayed after the drawer was
+        // reopened and the cloud loaded fine.
+        var galleryPath = CreateTempDirectory();
+        File.WriteAllText(Path.Combine(galleryPath, "a.png"), "test");
+
+        var mockTagIndex = BuildableTagIndex(new TagIndexBuildResult(1, 0, 0, 0));
+        mockTagIndex.SetupSequence(t => t.GetTagCloudAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("index locked"))
+            .ReturnsAsync(new[] { new TagFrequency("dog", 1) });
+
+        var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
+        await viewModel.LoadMediaCommand.ExecuteAsync(null);
+
+        viewModel.ToggleAdvancedSearchCommand.Execute(null);
+        await viewModel.WaitForTagCloudRefreshAsync();
+        viewModel.StatusMessage.Should().Contain("Tag cloud unavailable", "precondition: the first refresh failed");
+
+        viewModel.ToggleAdvancedSearchCommand.Execute(null);
+        viewModel.ToggleAdvancedSearchCommand.Execute(null);
+        await viewModel.WaitForTagCloudRefreshAsync();
+
+        viewModel.TagCloud.Select(t => t.Name).Should().Equal("dog");
+        viewModel.StatusMessage.Should().BeNull("the cloud loaded, so the failure text no longer applies");
+    }
+
+    [Fact]
     public async Task TagSearchMemo_ASlowLookupFromBeforeARebuild_IsNotReusedAfterIt()
     {
         // #686: a pass whose tag-index lookup was still running when a build
