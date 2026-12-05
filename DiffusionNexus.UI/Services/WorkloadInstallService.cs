@@ -23,6 +23,12 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
     private readonly HttpClient _httpClient;
 
     /// <summary>
+    /// Where the SDK downloader's own lines go (connections used, why a file fell back to one).
+    /// The service's logger; tests set their own to read the lines.
+    /// </summary>
+    internal ILogger DownloadLogger { get; init; } = Logger;
+
+    /// <summary>
     /// Known folder names for the embedded Python in ComfyUI portable installs.
     /// The portable package historically ships <c>python_embeded</c> (typo); newer
     /// builds may use <c>python_embedded</c>. We check both.
@@ -173,6 +179,7 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
         if (selectedModels.Count > 0)
         {
             var downloader = new FileDownloader(_httpClient);
+            var downloadLog = new SerilogInstallLog(DownloadLogger);
 
             // Build a lookup for the model entities from the configuration
             var modelLookup = (configuration.ModelDownloads ?? [])
@@ -204,7 +211,7 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
                     var (ok, fail) = await DownloadModelAsync(
                         downloader, configuration, model, repositoryPath,
                         extraBasePath, selectedVramGb, progress,
-                        downloadProgress, skipDownloadTokenProvider, cancellationToken);
+                        downloadProgress, downloadLog, skipDownloadTokenProvider, cancellationToken);
 
                     modelsDownloaded += ok;
                     modelsFailed += fail;
@@ -970,6 +977,7 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
         int selectedVramGb,
         IProgress<WorkloadInstallProgress>? progress,
         IProgress<DownloadProgress>? downloadProgress,
+        IProgress<InstallLogEntry> downloadLog,
         Func<CancellationToken>? skipDownloadTokenProvider,
         CancellationToken cancellationToken)
     {
@@ -1010,7 +1018,7 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
             // continue on the caller's thread, which is the window's.
             var result = await Task.Run(() => downloader.DownloadSingleFileAsync(
                 model.Url, destination, model.Name,
-                verboseLogging: false, logProgress: null, downloadProgress: downloadProgress,
+                verboseLogging: false, logProgress: downloadLog, downloadProgress: downloadProgress,
                 cancellationToken, skipToken), cancellationToken);
 
             if (result.Succeeded)
@@ -1054,7 +1062,7 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
             // On the pool, like the single-URL download above.
             var result = await Task.Run(() => downloader.DownloadSingleFileAsync(
                 link.Url, destination, model.Name,
-                verboseLogging: false, logProgress: null, downloadProgress: downloadProgress,
+                verboseLogging: false, logProgress: downloadLog, downloadProgress: downloadProgress,
                 cancellationToken, skipToken), cancellationToken);
 
             if (result.Succeeded)
