@@ -51,6 +51,16 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     private int _sortGeneration;
 
     /// <summary>
+    /// Makes the stamp check and the publish of a pass one step. In the app
+    /// every pass resumes on the UI thread, so nothing can run between the
+    /// two and this lock is never contended. Without a UI thread (the unit
+    /// tests) two passes resume on two pool threads, and an older pass that
+    /// passed its check could otherwise publish over a newer one that started
+    /// and finished in between (#686).
+    /// </summary>
+    private readonly object _publishLock = new();
+
+    /// <summary>
     /// Memoized tag-search results keyed by the (tag filters, NSFW mode)
     /// combination that produced them. The filter pipeline re-runs on every
     /// filename keystroke and every sort/date/favorites change — none of
@@ -1876,33 +1886,36 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
                 hasHydratedTagData ? scopedTagCounts : null, resultVideoCount);
         });
 
-        // A newer pass started while this one was querying/sorting — its
-        // results describe a filter state the UI has already moved past.
-        if (generation != Volatile.Read(ref _sortGeneration))
-            return;
+        lock (_publishLock)
+        {
+            // A newer pass started while this one was querying/sorting — its
+            // results describe a filter state the UI has already moved past.
+            if (generation != Volatile.Read(ref _sortGeneration))
+                return;
 
-        // Raised once here, when the new counts land — not on the count's
-        // own change (a second refresh, and none for the same total with a
-        // different mix) nor on the Show switch (the old counts under the
-        // new wording).
-        _filteredVideoCount = videoCount;
-        FilteredMatchCount = sortedList.Count;
-        OnPropertyChanged(nameof(FilteredMatchCountText));
-        _lastTagFilterFailed = tagFilterFailed;
-        _tagMatchesHiddenByOtherFilters = hiddenTagMatches;
-        _videosHiddenByOtherFilters = hiddenVideos;
-        OnPropertyChanged(nameof(HasHiddenTagMatches));
-        OnPropertyChanged(nameof(HiddenTagMatchesText));
-        OnPropertyChanged(nameof(CanRevealHiddenMatches));
+            // Raised once here, when the new counts land — not on the count's
+            // own change (a second refresh, and none for the same total with a
+            // different mix) nor on the Show switch (the old counts under the
+            // new wording).
+            _filteredVideoCount = videoCount;
+            FilteredMatchCount = sortedList.Count;
+            OnPropertyChanged(nameof(FilteredMatchCountText));
+            _lastTagFilterFailed = tagFilterFailed;
+            _tagMatchesHiddenByOtherFilters = hiddenTagMatches;
+            _videosHiddenByOtherFilters = hiddenVideos;
+            OnPropertyChanged(nameof(HasHiddenTagMatches));
+            OnPropertyChanged(nameof(HiddenTagMatchesText));
+            OnPropertyChanged(nameof(CanRevealHiddenMatches));
 
-        _lastScopedTagCounts = scopedCounts;
-        ApplyScopedTagCounts(scopedCounts);
-        // Scoped counts decide chip VISIBILITY now (zero-scoped chips are
-        // hidden), so the published cloud must be refreshed with them.
-        ApplyTagCloudSearch();
+            _lastScopedTagCounts = scopedCounts;
+            ApplyScopedTagCounts(scopedCounts);
+            // Scoped counts decide chip VISIBILITY now (zero-scoped chips are
+            // hidden), so the published cloud must be refreshed with them.
+            ApplyTagCloudSearch();
 
-        // Back on the original context (UI thread) — apply results directly
-        ApplySortedResults(sortedList, groups);
+            // Back on the original context (UI thread) — apply results directly
+            ApplySortedResults(sortedList, groups);
+        }
     }
 
     /// <summary>
