@@ -721,10 +721,12 @@ public partial class App : Application
         // No client timeout: the default 100 s fired before the SDK's own limit and read as a cancel,
         // which stopped the remaining models. Safe only because every call through this client carries
         // a cancellation token and the SDK's FileDownloader bounds a silent server itself (since 2.5.0).
+        // The unified logger takes the downloader's milestones into the in-app console.
         services.AddSingleton<IWorkloadInstallService>(sp =>
             new WorkloadInstallService(
                 sp.GetRequiredService<IGitService>(),
-                new HttpClient { Timeout = Timeout.InfiniteTimeSpan }));
+                new HttpClient { Timeout = Timeout.InfiniteTimeSpan },
+                sp.GetService<Domain.Services.UnifiedLogging.IUnifiedLogger>()));
 
         // Register SDK core services required by installation steps.
         // Fully qualified: DiffusionNexus.Service.Services also defines an IProcessRunner

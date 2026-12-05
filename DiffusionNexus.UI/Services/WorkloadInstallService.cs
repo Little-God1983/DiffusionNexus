@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using DiffusionNexus.Domain.Services.UnifiedLogging;
 using DiffusionNexus.Installer.SDK.Models.Configuration;
 using DiffusionNexus.Installer.SDK.Models.Entities;
 using DiffusionNexus.Installer.SDK.Services;
@@ -21,10 +22,11 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
 
     private readonly IGitService _gitService;
     private readonly HttpClient _httpClient;
+    private readonly IUnifiedLogger? _unifiedLogger;
 
     /// <summary>
-    /// Where the SDK downloader's own lines go (connections used, why a file fell back to one).
-    /// The service's logger; tests set their own to read the lines.
+    /// Where the SDK downloader's own lines go in the log file (connections used, why a file fell back
+    /// to one). The service's logger; tests set their own to read the lines.
     /// </summary>
     internal ILogger DownloadLogger { get; init; } = Logger;
 
@@ -36,13 +38,15 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
     private static readonly string[] PortablePythonFolders =
         ["python_embeded", "python_embedded", "python"];
 
-    public WorkloadInstallService(IGitService gitService, HttpClient httpClient)
+    /// <param name="unifiedLogger">The Unified Console, for the downloader's milestones; optional.</param>
+    public WorkloadInstallService(IGitService gitService, HttpClient httpClient, IUnifiedLogger? unifiedLogger = null)
     {
         ArgumentNullException.ThrowIfNull(gitService);
         ArgumentNullException.ThrowIfNull(httpClient);
 
         _gitService = gitService;
         _httpClient = httpClient;
+        _unifiedLogger = unifiedLogger;
     }
 
     /// <inheritdoc />
@@ -179,7 +183,7 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
         if (selectedModels.Count > 0)
         {
             var downloader = new FileDownloader(_httpClient);
-            var downloadLog = new SerilogInstallLog(DownloadLogger);
+            var downloadLog = new DownloadLogForwarder(DownloadLogger, _unifiedLogger);
 
             // Build a lookup for the model entities from the configuration
             var modelLookup = (configuration.ModelDownloads ?? [])
