@@ -1006,10 +1006,12 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
             var destination = ModelDestinationResolver.Resolve(
                 configuration, model, repositoryPath, modelBaseFolder);
 
-            var result = await downloader.DownloadSingleFileAsync(
+            // On the pool: the SDK's read and write loops (up to eight since 2.5.0) would otherwise
+            // continue on the caller's thread, which is the window's.
+            var result = await Task.Run(() => downloader.DownloadSingleFileAsync(
                 model.Url, destination, model.Name,
                 verboseLogging: false, logProgress: null, downloadProgress: downloadProgress,
-                cancellationToken, skipToken);
+                cancellationToken, skipToken), cancellationToken);
 
             if (result.Succeeded)
             {
@@ -1049,10 +1051,11 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
                 : ModelDestinationResolver.Resolve(
                     configuration, model, repositoryPath, modelBaseFolder);
 
-            var result = await downloader.DownloadSingleFileAsync(
+            // On the pool, like the single-URL download above.
+            var result = await Task.Run(() => downloader.DownloadSingleFileAsync(
                 link.Url, destination, model.Name,
                 verboseLogging: false, logProgress: null, downloadProgress: downloadProgress,
-                cancellationToken, skipToken);
+                cancellationToken, skipToken), cancellationToken);
 
             if (result.Succeeded)
             {
