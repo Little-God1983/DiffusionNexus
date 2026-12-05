@@ -32,8 +32,8 @@ as a project.
 dotnet build DiffusionNexus.sln                      # ~25 s warm, 0 errors, 25 known warnings (all in DiffusionNexus.Tests)
 dotnet build DiffusionNexus.UI                       # UI/ViewModel change only (pulls its dependencies)
 dotnet test  DiffusionNexus.Tests --no-build --filter "FullyQualifiedName~SettingsViewModel"   # one area: seconds
-dotnet test  DiffusionNexus.IntegrationTests --no-build   # headless UI tests: 56, ~2 s
-dotnet test  DiffusionNexus.sln --no-build           # everything: ~7,800 tests, ~4 min (2 online canaries skip)
+dotnet test  DiffusionNexus.IntegrationTests --no-build   # headless UI tests: 60, ~2 s
+dotnet test  DiffusionNexus.sln --no-build           # everything: ~7,970 tests, ~4 min (2 online canaries skip)
 ```
 
 - **After every change: build, then run the tests for the area you touched, before reporting back.**
