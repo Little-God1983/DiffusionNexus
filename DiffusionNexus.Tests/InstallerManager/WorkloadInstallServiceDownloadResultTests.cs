@@ -52,6 +52,24 @@ public class WorkloadInstallServiceDownloadResultTests
 
     #endregion
 
+    #region TallyModel
+
+    /// <summary>
+    /// The install summary counts models, so a model of several files counts once: failed when any file
+    /// failed, downloaded when at least one arrived and none failed, neither when every file was skipped.
+    /// </summary>
+    [Theory]
+    [InlineData(2, 0, 1, 0)]
+    [InlineData(1, 1, 0, 1)]
+    [InlineData(0, 2, 0, 1)]
+    [InlineData(0, 0, 0, 0)]
+    public void AModelOfSeveralFilesCountsOnce(int filesOk, int filesFailed, int modelOk, int modelFailed)
+    {
+        WorkloadInstallService.TallyModel(filesOk, filesFailed).Should().Be((modelOk, modelFailed));
+    }
+
+    #endregion
+
     #region DescribeDownload
 
     [Fact]
@@ -102,6 +120,45 @@ public class WorkloadInstallServiceDownloadResultTests
 
         WorkloadInstallService.DescribeDownload("flux.safetensors", result)
             .Should().Be("Downloaded flux.safetensors (size unverifiable)");
+    }
+
+    #endregion
+
+    #region DescribeMultiFileDownload
+
+    /// <summary>
+    /// A model with several links used to say only how many files failed. The first failed file's
+    /// reason is what the user can act on.
+    /// </summary>
+    [Fact]
+    public void WhenAFileOfSeveralFailedWithAReasonThenTheMessageNamesIt()
+    {
+        WorkloadInstallService.DescribeMultiFileDownload("flux", success: 1, fail: 1, firstError: "404 Not Found")
+            .Should().Be("Failed to download 1 file(s) for flux: 404 Not Found");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void WhenAFileOfSeveralFailedWithoutAReasonThenTheMessageIsAsBefore(string? firstError)
+    {
+        WorkloadInstallService.DescribeMultiFileDownload("flux", success: 0, fail: 2, firstError)
+            .Should().Be("Failed to download 2 file(s) for flux");
+    }
+
+    [Fact]
+    public void WhenEveryFileOfSeveralArrivedThenTheMessageSaysDownloaded()
+    {
+        WorkloadInstallService.DescribeMultiFileDownload("flux", success: 2, fail: 0, firstError: null)
+            .Should().Be("Downloaded flux");
+    }
+
+    [Fact]
+    public void WhenEveryFileOfSeveralWasSkippedThenTheMessageSaysSkipped()
+    {
+        WorkloadInstallService.DescribeMultiFileDownload("flux", success: 0, fail: 0, firstError: null)
+            .Should().Be("Skipped flux");
     }
 
     #endregion
