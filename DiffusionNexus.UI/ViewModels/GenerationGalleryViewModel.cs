@@ -86,6 +86,10 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
 
     private sealed record TagSearchMemo(string Key, int Version, HashSet<string>? TagMatches, HashSet<string>? KnownNsfwPaths);
 
+    /// <summary>Set by a filter pass that failed closed, cleared by the next one that did not.</summary>
+    private const string TagFilterUnavailableMessage =
+        "Tag filter unavailable — the tag index could not be queried. Clear filters to show all images.";
+
     /// <summary>
     /// Cancels the running index build. Non-null only for the duration of one
     /// <see cref="BuildTagIndexAsync"/> call; created and disposed there, and
@@ -1744,8 +1748,11 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
                     // Stamped with the version read BEFORE the lookup: if the
                     // index changed while it ran, this memo is already stale
                     // and the next pass misses it instead of reusing it.
+                    // Stored only while still current, so it cannot push out
+                    // the memo of a newer pass that ran after the invalidation.
                     memo = new TagSearchMemo(cacheKey, memoVersion, tagMatches, nsfwPaths);
-                    _tagSearchMemo = memo;
+                    if (memoVersion == Volatile.Read(ref _tagSearchMemoVersion))
+                        _tagSearchMemo = memo;
                 }
 
                 tagMatchPaths = memo.TagMatches;
@@ -1940,8 +1947,14 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
 
             if (tagFilterFailed)
             {
-                StatusMessage = "Tag filter unavailable — the tag index could not be queried. Clear filters to show all images.";
+                StatusMessage = TagFilterUnavailableMessage;
                 InvalidateTagSearchCache();
+            }
+            else if (StatusMessage == TagFilterUnavailableMessage)
+            {
+                // The index answered again (or no tag filter is active any
+                // more), so the failure text no longer describes the grid.
+                StatusMessage = null;
             }
 
             // Raised once here, when the new counts land — not on the count's

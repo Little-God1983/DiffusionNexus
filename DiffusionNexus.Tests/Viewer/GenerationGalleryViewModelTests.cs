@@ -510,6 +510,36 @@ public class GenerationGalleryViewModelTests : IDisposable
     }
 
     [Fact]
+    public async Task FailedTagQuery_ItsStatusMessageClearsOnceTheIndexAnswersAgain()
+    {
+        // #686 review: the "Tag filter unavailable" text stayed after a later
+        // pass queried the index fine and filled the grid again.
+        var galleryPath = CreateTempDirectory();
+        var image = Path.Combine(galleryPath, "still.png");
+        File.WriteAllText(image, "test");
+
+        var mockTagIndex = new Mock<ITagIndexService>();
+        mockTagIndex.SetupSequence(t => t.SearchAsync(It.IsAny<IReadOnlyList<string>>(), It.IsAny<NsfwFilterMode>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("index locked"))
+            .ReturnsAsync(new[] { image });
+
+        var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
+        await viewModel.LoadMediaCommand.ExecuteAsync(null);
+        viewModel.SelectedDateFilter = "All Time";
+        await viewModel.WaitForSortingAsync();
+
+        viewModel.ToggleTagFilterCommand.Execute("dog");
+        await viewModel.WaitForSortingAsync();
+        viewModel.StatusMessage.Should().Contain("Tag filter unavailable", "precondition: the first query failed");
+
+        viewModel.SelectedSortOption = "Name";
+        await viewModel.WaitForSortingAsync();
+
+        viewModel.MediaItems.Should().ContainSingle();
+        viewModel.StatusMessage.Should().BeNull("the index answered again, so the failure text no longer describes the grid");
+    }
+
+    [Fact]
     public async Task FailedTagQuery_GetsItsOwnEmptyState_NotTagIndexingAdvice()
     {
         // A failed tag-index query empties the grid on purpose (fail closed).
@@ -1861,6 +1891,11 @@ public class GenerationGalleryViewModelTests : IDisposable
 
         viewModel.MediaItems.Select(i => Path.GetFileName(i.FilePath)).Should().Equal(new[] { "a.png" },
             "after the build only b.png is NSFW; the old answer (a.png) must not come back from the memo");
+
+        // Nor may the slow lookup's stale memo push out the build pass's current one: the sort change
+        // reuses that one instead of querying again.
+        mockTagIndex.Verify(t => t.SearchAsync(It.IsAny<IReadOnlyList<string>>(), It.IsAny<NsfwFilterMode>(), It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
     }
 
     [Fact]

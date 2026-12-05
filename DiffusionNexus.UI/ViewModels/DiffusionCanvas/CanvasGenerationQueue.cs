@@ -224,10 +224,13 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
     {
         while (true)
         {
-            // Completing the previous batch's task can drop or clear the next one inline.
+            // Completing the previous batch's task can drop or clear the next one inline. RunOneAsync
+            // did not put the queue to rest then (it still held that batch), so it happens here.
             if (Batches.Count == 0)
             {
                 _pumping = false;
+                GoIdle();
+                RaiseReadout();
                 return;
             }
 
@@ -294,16 +297,20 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
         Trace(cancelled ? $"Batch #{batch.Number} cancelled." : $"Batch #{batch.Number} finished.");
 
         if (Batches.Count == 0)
-        {
-            ForgetPace();
-            _paceKey = null;
-            Guard(() => IsBusy = false);
-            Trace("The generation queue is empty.");
-        }
+            GoIdle();
 
         RaiseReadout();
 
         // The batch's task is completed by PumpAsync, once the worker itself has settled too.
+    }
+
+    /// <summary>Nothing is left to run: the pace is forgotten and the queue stops being busy.</summary>
+    private void GoIdle()
+    {
+        ForgetPace();
+        _paceKey = null;
+        Guard(() => IsBusy = false);
+        Trace("The generation queue is empty.");
     }
 
     /// <summary>
