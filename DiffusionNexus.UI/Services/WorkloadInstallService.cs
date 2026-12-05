@@ -970,7 +970,8 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
     /// <summary>
     /// Downloads a single model using the same logic as the SDK's ModelDownloadStepHandler:
     /// resolves destination via <see cref="ModelDestinationResolver"/>, selects best VRAM
-    /// links via <see cref="VramProfileHelper"/>.
+    /// links via <see cref="VramProfileHelper"/>. Returns one count for the model, however many
+    /// files it has (<see cref="TallyModel"/>).
     /// </summary>
     private static async Task<(int Success, int Fail)> DownloadModelAsync(
         FileDownloader downloader,
@@ -1075,17 +1076,10 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
                 TryRenameToConfiguredName(link.Url, destination, model.Name);
             }
 
-            // The tally keeps only counts: each file's reason and warning go to the log here, and the
-            // first reason into the model's message.
-            if (result.Outcome == FileDownloadOutcome.Failed)
-            {
-                Logger.Warning("Download of {Url} for {Name} failed: {Error}", link.Url, model.Name, result.ErrorMessage);
-                if (string.IsNullOrWhiteSpace(firstError))
-                    firstError = result.ErrorMessage;
-            }
-
-            if (!string.IsNullOrWhiteSpace(result.Warning))
-                Logger.Warning("Download of {Url} for {Name}: {Warning}", link.Url, model.Name, result.Warning);
+            // The tally keeps only counts, so the first failure's reason is kept for the model's message.
+            // Each file's reason and warning are already in the log: the SDK reports them to downloadLog.
+            if (result.Outcome == FileDownloadOutcome.Failed && string.IsNullOrWhiteSpace(firstError))
+                firstError = result.ErrorMessage;
 
             var (linkSuccess, linkFail) = TallyDownload(result);
             success += linkSuccess;
@@ -1093,7 +1087,7 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
         }
 
         ReportMultiFileDownloadResult(progress, model.Id, model.Name, success, fail, firstError);
-        return (success, fail);
+        return TallyModel(success, fail);
     }
 
     /// <summary>
@@ -1181,6 +1175,16 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
             FileDownloadOutcome.SkippedByUser => (0, 0),
             _ => (0, 1)
         };
+
+    /// <summary>
+    /// One model's share of the install summary, which counts models: a model of several files is
+    /// failed when any file failed, downloaded when at least one arrived, and neither when every file
+    /// was skipped. Its own progress message still names the number of files.
+    /// </summary>
+    internal static (int Success, int Fail) TallyModel(int filesSucceeded, int filesFailed)
+        => filesFailed > 0 ? (0, 1)
+            : filesSucceeded > 0 ? (1, 0)
+            : (0, 0);
 
     /// <summary>
     /// Truthful progress message for one file, including any size-verification warning

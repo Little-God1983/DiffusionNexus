@@ -8,9 +8,10 @@ namespace DiffusionNexus.UI.Services;
 
 /// <summary>
 /// Forwards the SDK downloader's log lines, so a user report shows what a download did: how many
-/// connections it used, and why a file fell back to one. Every line goes to the Serilog file at the
-/// matching level; the milestones (Info, Success, Warning, Error) also go to the Unified Console, which
-/// is what a user exports. Debug and Trace (each part request, each retry) stay in the file.
+/// connections it used, and why a file fell back to one. The milestones (Info, Success, Warning, Error)
+/// go to the Unified Console, which is what a user exports and which writes them to the Serilog file
+/// itself. Debug and Trace (each part request, each retry) go only to the file, and so does every line
+/// when there is no unified logger: each line lands in the file exactly once.
 /// <para>
 /// Stateless on purpose: since SDK 2.5.0 the downloader reports from several connections at once. A
 /// <see cref="Progress{T}"/> would post every line to the window's thread; Serilog's logger and the
@@ -28,29 +29,37 @@ internal sealed class DownloadLogForwarder(ILogger logger, IUnifiedLogger? unifi
     {
         // Called from inside the SDK's download: a missing entry is dropped, never thrown back into it.
         if (value is null) return;
-        _logger.Write(ToSerilogLevel(value.Level), "Download: {Message}", value.Message);
 
-        switch (value.Level)
+        if (unifiedLogger is not null)
         {
-            case SdkLogLevel.Info or SdkLogLevel.Success:
-                unifiedLogger?.Info(LogCategory.Download, LogSource, value.Message);
-                break;
-            case SdkLogLevel.Warning:
-                unifiedLogger?.Warn(LogCategory.Download, LogSource, value.Message);
-                break;
-            case SdkLogLevel.Error or SdkLogLevel.Critical:
-                unifiedLogger?.Error(LogCategory.Download, LogSource, value.Message);
-                break;
-            // Debug and Trace (each part request, each retry) stay in the log file.
+            switch (value.Level)
+            {
+                case SdkLogLevel.Info or SdkLogLevel.Success:
+                    unifiedLogger.Info(LogCategory.Download, LogSource, value.Message);
+                    return;
+                case SdkLogLevel.Warning:
+                    unifiedLogger.Warn(LogCategory.Download, LogSource, value.Message);
+                    return;
+                case SdkLogLevel.Error or SdkLogLevel.Critical:
+                    unifiedLogger.Error(LogCategory.Download, LogSource, value.Message);
+                    return;
+                case SdkLogLevel.Debug or SdkLogLevel.Trace:
+                    break; // The firehose stays out of the console.
+                // An unknown level falls through as well: written to the file, not to the console.
+            }
         }
+
+        _logger.Write(ToSerilogLevel(value.Level) ?? LogEventLevel.Information, "Download: {Message}", value.Message);
     }
 
     /// <summary>
-    /// The SDK's level as Serilog's. An explicit, total switch (like <c>ManagedEngineInstaller.ToSdkLogLevel</c>):
-    /// it fails to compile on drift and never throws inside the SDK's callback. Success is a finished step,
-    /// so Information; Critical has no use in the downloader and reads as Error, not as the app's Fatal.
+    /// The SDK's level as Serilog's, or null for a level this class does not know, which
+    /// <see cref="Report"/> writes to the file as Information and keeps out of the console. The switch
+    /// never throws inside the SDK's callback; a test walks every SDK level so a new one is placed on
+    /// purpose. Success is a finished step, so Information; Critical has no use in the downloader and
+    /// reads as Error, not as the app's Fatal.
     /// </summary>
-    internal static LogEventLevel ToSerilogLevel(SdkLogLevel level) => level switch
+    internal static LogEventLevel? ToSerilogLevel(SdkLogLevel level) => level switch
     {
         SdkLogLevel.Trace => LogEventLevel.Verbose,
         SdkLogLevel.Debug => LogEventLevel.Debug,
@@ -59,6 +68,6 @@ internal sealed class DownloadLogForwarder(ILogger logger, IUnifiedLogger? unifi
         SdkLogLevel.Warning => LogEventLevel.Warning,
         SdkLogLevel.Error => LogEventLevel.Error,
         SdkLogLevel.Critical => LogEventLevel.Error,
-        _ => LogEventLevel.Information
+        _ => null
     };
 }

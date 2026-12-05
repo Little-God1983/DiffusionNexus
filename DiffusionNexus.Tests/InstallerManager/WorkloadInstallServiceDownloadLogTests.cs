@@ -117,6 +117,11 @@ public sealed class WorkloadInstallServiceDownloadLogTests : IDisposable
         console.Invocations.SelectMany(i => i.Arguments).OfType<string>()
             .Should().NotContain(m => m.Contains("HTTP GET"),
                 "the SDK's Debug lines (each request, each retry) are the firehose; the console is for milestones");
+
+        // The unified logger writes its entries to the file itself: the forwarder writes only the rest there.
+        _events.Should().Contain(e => e.Level == LogEventLevel.Debug && e.RenderMessage().Contains("HTTP GET"));
+        _events.Should().NotContain(e => e.RenderMessage().Contains("Downloading flux.safetensors"),
+            "a milestone written by the forwarder and by the unified logger would land twice in the file");
     }
 
     [Theory]
@@ -134,7 +139,21 @@ public sealed class WorkloadInstallServiceDownloadLogTests : IDisposable
         new DownloadLogForwarder(_logger, console.Object).Report(new InstallLogEntry { Level = sdkLevel, Message = "line" });
 
         console.Invocations.Select(i => i.Method.Name).Should().Equal(expected is null ? [] : [expected]);
-        _events.Should().ContainSingle("every line still reaches the log file");
+        if (expected is null)
+            _events.Should().ContainSingle("a line the console does not take still reaches the log file");
+        else
+            _events.Should().BeEmpty("the unified logger writes the line to the file itself; a second write would double it");
+    }
+
+    /// <summary>
+    /// The level switches end in a fallback arm (an unknown level goes to the file as Information and not to
+    /// the console), so the compiler does not flag a new SDK level. This does.
+    /// </summary>
+    [Fact]
+    public void EverySdkLevelHasAnExplicitArm()
+    {
+        Enum.GetValues<SdkLogLevel>().Should().OnlyContain(l => DownloadLogForwarder.ToSerilogLevel(l) != null,
+            "a new SDK level must be placed on purpose, in the file and in the console mapping");
     }
 
     [Fact]

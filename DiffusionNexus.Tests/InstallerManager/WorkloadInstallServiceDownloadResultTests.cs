@@ -52,6 +52,24 @@ public class WorkloadInstallServiceDownloadResultTests
 
     #endregion
 
+    #region TallyModel
+
+    /// <summary>
+    /// The install summary counts models, so a model of several files counts once: failed when any file
+    /// failed, downloaded when at least one arrived and none failed, neither when every file was skipped.
+    /// </summary>
+    [Theory]
+    [InlineData(2, 0, 1, 0)]
+    [InlineData(1, 1, 0, 1)]
+    [InlineData(0, 2, 0, 1)]
+    [InlineData(0, 0, 0, 0)]
+    public void AModelOfSeveralFilesCountsOnce(int filesOk, int filesFailed, int modelOk, int modelFailed)
+    {
+        WorkloadInstallService.TallyModel(filesOk, filesFailed).Should().Be((modelOk, modelFailed));
+    }
+
+    #endregion
+
     #region DescribeDownload
 
     [Fact]
