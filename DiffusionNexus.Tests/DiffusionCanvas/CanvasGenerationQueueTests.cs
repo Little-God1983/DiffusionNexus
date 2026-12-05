@@ -149,21 +149,29 @@ public class CanvasGenerationQueueTests
         // Batch 1 ends with batch 2 still waiting, so the queue is not idle yet when batch 1's task
         // completes. If whoever awaits batch 1 clears the queue right then (inline), the worker finds
         // nothing left and must still put the queue to rest: not busy, and no pace kept.
+        // Read at batch 2's own completion, inline: whoever awaits the dropped batch must already
+        // find the queue at rest, and nothing may change it after that (the worker runs on a
+        // different thread from this test's awaits).
         var h = new Harness();
         var first = h.Enqueue(h.Batch(1));
         var second = h.Enqueue(h.Batch(2));
-        var observer = first.ContinueWith(_ => h.Queue.ClearQueuedCommand.Execute(null),
+        _ = first.ContinueWith(_ => h.Queue.ClearQueuedCommand.Execute(null),
             TaskContinuationOptions.ExecuteSynchronously);
+        bool? busyAtSecondsCompletion = null;
+        string[]? traceAtSecondsCompletion = null;
+        var observer = second.ContinueWith(_ =>
+        {
+            busyAtSecondsCompletion = h.Queue.IsBusy;
+            traceAtSecondsCompletion = [.. h.Trace];
+        }, TaskContinuationOptions.ExecuteSynchronously);
 
         h.Finish(1);
         await observer;
-        await second;
 
         h.Started.Should().Equal(1);
         h.Dropped.Should().Equal(2);
-        h.Queue.Batches.Should().BeEmpty();
-        h.Queue.IsBusy.Should().BeFalse("nothing is left to run");
-        h.Trace.Should().Contain("The generation queue is empty.");
+        busyAtSecondsCompletion.Should().BeFalse("nothing is left to run");
+        traceAtSecondsCompletion.Should().ContainSingle(line => line == "The generation queue is empty.");
     }
 
     [Fact]

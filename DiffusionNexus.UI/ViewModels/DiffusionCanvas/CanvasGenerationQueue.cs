@@ -214,25 +214,28 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
     /// </summary>
     /// <remarks>
     /// A batch that ran has its task completed only after the worker has settled: whether it goes on,
-    /// and if not, <see cref="_pumping"/> cleared. (A batch dropped without running is completed by
-    /// <see cref="Drop"/> at once; if that happens inline from another batch's completion, the queue is
-    /// put to rest a moment later, at the top of the next loop.) Whoever awaits the batch can run as soon as it completes (inline,
-    /// or in the tests on another thread), and a Generate pressed then must find the worker either
-    /// carrying on or stopped, never between the two: stopped-but-flagged made that Enqueue start no
-    /// worker, so its batch never ran, and a worker still reading <see cref="Batches"/> raced the Add
-    /// (#686).
+    /// and if not, <see cref="_pumping"/> cleared. Whoever awaits the batch can run as soon as it
+    /// completes (inline, or in the tests on another thread), and a Generate pressed then must find the
+    /// worker either carrying on or stopped, never between the two: stopped-but-flagged made that
+    /// Enqueue start no worker, so its batch never ran, and a worker still reading
+    /// <see cref="Batches"/> raced the Add (#686). A batch dropped from another batch's completion is
+    /// completed by <see cref="Drop"/>, which puts the queue to rest first when nothing is left.
     /// </remarks>
     private async Task PumpAsync()
     {
         while (true)
         {
-            // Completing the previous batch's task can drop or clear the next one inline. RunOneAsync
-            // did not put the queue to rest then (it still held that batch), so it happens here.
+            // Completing the previous batch's task can drop or clear the next one inline. Drop has then
+            // put the queue to rest already; this only covers a path that left it busy.
             if (Batches.Count == 0)
             {
                 _pumping = false;
-                GoIdle();
-                RaiseReadout();
+                if (IsBusy)
+                {
+                    GoIdle();
+                    RaiseReadout();
+                }
+
                 return;
             }
 
@@ -306,9 +309,15 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
         // The batch's task is completed by PumpAsync, once the worker itself has settled too.
     }
 
-    /// <summary>Nothing is left to run: the pace is forgotten and the queue stops being busy.</summary>
+    /// <summary>
+    /// Nothing is left to run: the pace is forgotten and the queue stops being busy. Does nothing when
+    /// the queue already rests, so a drop between batches and the worker's exit do not do it twice.
+    /// </summary>
     private void GoIdle()
     {
+        if (!IsBusy)
+            return;
+
         ForgetPace();
         _paceKey = null;
         Guard(() => IsBusy = false);
@@ -415,6 +424,12 @@ public sealed partial class CanvasGenerationQueue : ObservableObject
     {
         if (ReferenceEquals(batch, _running) || !Batches.Remove(batch))
             return false;
+
+        // Nothing running and nothing left: this happens between two batches, when the one that
+        // just ended had this one waiting behind it. Rest now, before this batch's task completes,
+        // so whoever awaits it finds the queue settled (the worker's own exit then has nothing to do).
+        if (_running is null && Batches.Count == 0)
+            GoIdle();
 
         RaiseReadout();
         Guard(() => batch.Work?.OnDropped?.Invoke());

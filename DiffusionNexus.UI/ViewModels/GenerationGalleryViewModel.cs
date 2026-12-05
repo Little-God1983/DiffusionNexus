@@ -787,6 +787,12 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
     /// </summary>
     private int _tagCloudPublished;
 
+    /// <summary>
+    /// The number of the newest refresh that failed and said so. Only a newer
+    /// successful refresh clears that message. Under <see cref="_publishLock"/>.
+    /// </summary>
+    private int _tagCloudFailed;
+
     private const string TagCloudUnavailableMessage = "Tag cloud unavailable — the tag index could not be queried.";
 
     /// <summary>
@@ -1085,7 +1091,10 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
                     return;
 
                 _tagCloudPublished = refresh;
-                if (StatusMessage == TagCloudUnavailableMessage)
+                // Cleared only by a refresh newer than the last one that
+                // failed: an older cloud may still be shown, but it must not
+                // hide that the newest query failed.
+                if (refresh > _tagCloudFailed && StatusMessage == TagCloudUnavailableMessage)
                     StatusMessage = null;
 
                 var activeNames = ActiveTagFilters.ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -1108,7 +1117,10 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
             {
                 // Said only when no newer refresh has published a cloud since.
                 if (refresh >= _tagCloudPublished)
+                {
+                    _tagCloudFailed = Math.Max(_tagCloudFailed, refresh);
                     StatusMessage = TagCloudUnavailableMessage;
+                }
             }
         }
     }
@@ -1153,8 +1165,11 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
 
     private void InvalidateTagSearchCache()
     {
-        Interlocked.Increment(ref _tagSearchMemoVersion);
-        _tagSearchMemo = null;
+        lock (_publishLock)
+        {
+            _tagSearchMemoVersion++;
+            _tagSearchMemo = null;
+        }
     }
 
     [RelayCommand]
@@ -1769,9 +1784,14 @@ public partial class GenerationGalleryViewModel : BusyViewModelBase, IThumbnailA
                     // and the next pass misses it instead of reusing it.
                     // Stored only while still current, so it cannot push out
                     // the memo of a newer pass that ran after the invalidation.
+                    // Check and store under the lock InvalidateTagSearchCache
+                    // takes, so no invalidation lands between the two.
                     memo = new TagSearchMemo(cacheKey, memoVersion, tagMatches, nsfwPaths);
-                    if (memoVersion == Volatile.Read(ref _tagSearchMemoVersion))
-                        _tagSearchMemo = memo;
+                    lock (_publishLock)
+                    {
+                        if (memoVersion == _tagSearchMemoVersion)
+                            _tagSearchMemo = memo;
+                    }
                 }
 
                 tagMatchPaths = memo.TagMatches;

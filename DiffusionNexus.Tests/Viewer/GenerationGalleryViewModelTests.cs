@@ -1879,6 +1879,39 @@ public class GenerationGalleryViewModelTests : IDisposable
     }
 
     [Fact]
+    public async Task TagCloud_AnOlderRefreshThatWorks_KeepsTheNewerOnesFailureMessage()
+    {
+        // #686 review: the drawer is opened (slow refresh), closed and opened
+        // again (that refresh fails). The slow one then loads a cloud. It is
+        // shown, but the status must still say the newest query failed.
+        var galleryPath = CreateTempDirectory();
+        File.WriteAllText(Path.Combine(galleryPath, "a.png"), "test");
+
+        var slowCloud = new TaskCompletionSource<IReadOnlyList<TagFrequency>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mockTagIndex = BuildableTagIndex(new TagIndexBuildResult(1, 0, 0, 0));
+        mockTagIndex.SetupSequence(t => t.GetTagCloudAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(slowCloud.Task)
+            .ThrowsAsync(new InvalidOperationException("index locked"));
+
+        var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
+        await viewModel.LoadMediaCommand.ExecuteAsync(null);
+
+        viewModel.ToggleAdvancedSearchCommand.Execute(null);
+        var slowRefresh = viewModel.WaitForTagCloudRefreshAsync();
+        viewModel.ToggleAdvancedSearchCommand.Execute(null);
+        viewModel.ToggleAdvancedSearchCommand.Execute(null);
+        await viewModel.WaitForTagCloudRefreshAsync();
+        viewModel.StatusMessage.Should().Contain("Tag cloud unavailable", "precondition: the newer refresh failed");
+
+        slowCloud.SetResult(new[] { new TagFrequency("dog", 1) });
+        await slowRefresh;
+
+        viewModel.TagCloud.Select(t => t.Name).Should().Equal("dog");
+        viewModel.StatusMessage.Should().Contain("Tag cloud unavailable",
+            "the newest query failed, and the older cloud must not hide that");
+    }
+
+    [Fact]
     public async Task TagCloud_ItsFailureMessageClearsOnceARefreshWorks()
     {
         // #686 review: "Tag cloud unavailable" stayed after the drawer was
