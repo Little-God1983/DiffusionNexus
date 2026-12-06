@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    # A good run takes about 7 minutes. Without a cap a hung test holds the run for GitHub's 6-hour default.
+    timeout-minutes: 30
     permissions:
       packages: read
       contents: read
@@ -51,5 +53,16 @@ jobs:
     - name: Check for pending EF model changes
       run: dotnet ef migrations has-pending-model-changes --project DiffusionNexus.DataAccess --startup-project DiffusionNexus.DataAccess --context DiffusionNexusCoreDbContext --no-build --configuration Release
 
+    # --blame-hang: a test still running after 5 minutes stops the run, the log names it, and a dump of the
+    # test host shows where it waits (uploaded below). No single test comes near 5 minutes.
     - name: Test
-      run: dotnet test --no-build --configuration Release --verbosity normal
+      run: dotnet test --no-build --configuration Release --verbosity normal --blame-hang --blame-hang-timeout 5m --blame-hang-dump-type mini --results-directory TestResults
+
+    - name: Upload hang dumps
+      if: failure() || cancelled()
+      uses: actions/upload-artifact@v4
+      with:
+        name: test-hang-diagnostics
+        path: TestResults/**
+        if-no-files-found: ignore
+        retention-days: 7
