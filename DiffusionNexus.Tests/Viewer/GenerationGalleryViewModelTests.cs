@@ -1634,6 +1634,8 @@ public class GenerationGalleryViewModelTests : IDisposable
             tagIndexService: mockTagIndex.Object);
 
         await viewModel.LoadMediaCommand.ExecuteAsync(null);
+        // With a non-empty index the load re-runs the filter pass without awaiting it; its publish replaces MediaItems.
+        await viewModel.WaitForSortingAsync();
 
         mockTagIndex.Verify(t => t.GetTagsForFilesAsync(It.IsAny<IReadOnlyList<string>>(), It.IsAny<CancellationToken>()), Times.Once);
         var item = viewModel.MediaItems.Single();
@@ -1979,6 +1981,8 @@ public class GenerationGalleryViewModelTests : IDisposable
 
         var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
         await viewModel.LoadMediaCommand.ExecuteAsync(null);
+        // With a non-empty index the load re-runs the filter pass without awaiting it; its publish re-emits TagCloud.
+        await viewModel.WaitForSortingAsync();
 
         viewModel.ToggleAdvancedSearchCommand.Execute(null);
         await viewModel.WaitForTagCloudRefreshAsync();
@@ -2636,6 +2640,9 @@ public class GenerationGalleryViewModelTests : IDisposable
         var viewModel = CreateGalleryViewModel(galleryPath, tagIndex);
         viewModel.DialogService = mockDialog.Object;
         await viewModel.LoadMediaCommand.ExecuteAsync(null);
+        // With a non-empty index the load re-runs the filter pass without awaiting it; publishing after the
+        // delete would put the deleted item back into MediaItems.
+        await viewModel.WaitForSortingAsync();
         viewModel.TotalGalleryImageCount.Should().Be(2);
         viewModel.IndexedImageCount.Should().Be(2);
 
