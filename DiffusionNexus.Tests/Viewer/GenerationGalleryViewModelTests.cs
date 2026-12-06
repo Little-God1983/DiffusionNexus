@@ -1340,6 +1340,8 @@ public class GenerationGalleryViewModelTests : IDisposable
             tagIndexService: mockTagIndex.Object);
 
         await viewModel.BuildTagIndexCommand.ExecuteAsync(null);
+        // The build ends by starting a filter pass it does not await; its publish re-emits TagCloud.
+        await viewModel.WaitForSortingAsync();
 
         viewModel.IndexedImageCount.Should().Be(2);
         viewModel.TagCloud.Should().ContainSingle(t => t.Name == "dog" && t.Count == 2);
@@ -1632,6 +1634,8 @@ public class GenerationGalleryViewModelTests : IDisposable
             tagIndexService: mockTagIndex.Object);
 
         await viewModel.LoadMediaCommand.ExecuteAsync(null);
+        // With a non-empty index the load re-runs the filter pass without awaiting it; its publish replaces MediaItems.
+        await viewModel.WaitForSortingAsync();
 
         mockTagIndex.Verify(t => t.GetTagsForFilesAsync(It.IsAny<IReadOnlyList<string>>(), It.IsAny<CancellationToken>()), Times.Once);
         var item = viewModel.MediaItems.Single();
@@ -1867,9 +1871,10 @@ public class GenerationGalleryViewModelTests : IDisposable
         File.WriteAllText(Path.Combine(galleryPath, "a.png"), "test");
 
         var slowCloud = new TaskCompletionSource<IReadOnlyList<TagFrequency>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slowCloudAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var mockTagIndex = BuildableTagIndex(new TagIndexBuildResult(1, 0, 0, 0));
         mockTagIndex.SetupSequence(t => t.GetTagCloudAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .Returns(slowCloud.Task)
+            .Returns(() => FirstCallGets(slowCloud, slowCloudAsked))
             .ReturnsAsync(new[] { new TagFrequency("dog", 1) });
 
         var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
@@ -1877,8 +1882,11 @@ public class GenerationGalleryViewModelTests : IDisposable
 
         viewModel.ToggleAdvancedSearchCommand.Execute(null);
         var staleRefresh = viewModel.WaitForTagCloudRefreshAsync();
+        await slowCloudAsked.Task.WaitAsync(SlowCallTimeout);
 
         await viewModel.BuildTagIndexCommand.ExecuteAsync(null);
+        // The build ends by starting a filter pass it does not await; its publish re-emits TagCloud.
+        await viewModel.WaitForSortingAsync();
         viewModel.TagCloud.Select(t => t.Name).Should().Equal("dog");
 
         slowCloud.SetResult(new[] { new TagFrequency("cat", 1) });
@@ -1898,9 +1906,10 @@ public class GenerationGalleryViewModelTests : IDisposable
         File.WriteAllText(Path.Combine(galleryPath, "a.png"), "test");
 
         var slowCloud = new TaskCompletionSource<IReadOnlyList<TagFrequency>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slowCloudAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var mockTagIndex = BuildableTagIndex(new TagIndexBuildResult(1, 0, 0, 0));
         mockTagIndex.SetupSequence(t => t.GetTagCloudAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .Returns(slowCloud.Task)
+            .Returns(() => FirstCallGets(slowCloud, slowCloudAsked))
             .ThrowsAsync(new InvalidOperationException("index locked"));
 
         var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
@@ -1908,7 +1917,10 @@ public class GenerationGalleryViewModelTests : IDisposable
 
         viewModel.ToggleAdvancedSearchCommand.Execute(null);
         var slowRefresh = viewModel.WaitForTagCloudRefreshAsync();
+        await slowCloudAsked.Task.WaitAsync(SlowCallTimeout);
         await viewModel.BuildTagIndexCommand.ExecuteAsync(null);
+        // The build ends by starting a filter pass it does not await; its publish re-emits TagCloud.
+        await viewModel.WaitForSortingAsync();
 
         slowCloud.SetResult(new[] { new TagFrequency("dog", 1) });
         await slowRefresh;
@@ -1927,16 +1939,20 @@ public class GenerationGalleryViewModelTests : IDisposable
         File.WriteAllText(Path.Combine(galleryPath, "a.png"), "test");
 
         var slowCloud = new TaskCompletionSource<IReadOnlyList<TagFrequency>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slowCloudAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var mockTagIndex = BuildableTagIndex(new TagIndexBuildResult(1, 0, 0, 0));
         mockTagIndex.SetupSequence(t => t.GetTagCloudAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .Returns(slowCloud.Task)
+            .Returns(() => FirstCallGets(slowCloud, slowCloudAsked))
             .ThrowsAsync(new InvalidOperationException("index locked"));
 
         var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
         await viewModel.LoadMediaCommand.ExecuteAsync(null);
+        // With a non-empty index the load re-runs the filter pass without awaiting it; its publish re-emits TagCloud.
+        await viewModel.WaitForSortingAsync();
 
         viewModel.ToggleAdvancedSearchCommand.Execute(null);
         var slowRefresh = viewModel.WaitForTagCloudRefreshAsync();
+        await slowCloudAsked.Task.WaitAsync(SlowCallTimeout);
         viewModel.ToggleAdvancedSearchCommand.Execute(null);
         viewModel.ToggleAdvancedSearchCommand.Execute(null);
         await viewModel.WaitForTagCloudRefreshAsync();
@@ -1965,6 +1981,8 @@ public class GenerationGalleryViewModelTests : IDisposable
 
         var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
         await viewModel.LoadMediaCommand.ExecuteAsync(null);
+        // With a non-empty index the load re-runs the filter pass without awaiting it; its publish re-emits TagCloud.
+        await viewModel.WaitForSortingAsync();
 
         viewModel.ToggleAdvancedSearchCommand.Execute(null);
         await viewModel.WaitForTagCloudRefreshAsync();
@@ -1994,9 +2012,10 @@ public class GenerationGalleryViewModelTests : IDisposable
         File.WriteAllText(second, "test");
 
         var slowLookup = new TaskCompletionSource<IReadOnlyList<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slowLookupAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var mockTagIndex = BuildableTagIndex(new TagIndexBuildResult(2, 0, 0, 0));
         mockTagIndex.SetupSequence(t => t.SearchAsync(It.IsAny<IReadOnlyList<string>>(), It.IsAny<NsfwFilterMode>(), It.IsAny<CancellationToken>()))
-            .Returns(slowLookup.Task)
+            .Returns(() => FirstCallGets(slowLookup, slowLookupAsked))
             .ReturnsAsync(new[] { second })
             .ReturnsAsync(new[] { second });
 
@@ -2007,6 +2026,7 @@ public class GenerationGalleryViewModelTests : IDisposable
 
         viewModel.SetNsfwFilterCommand.Execute(nameof(NsfwFilterMode.HideNsfw));
         var stalePass = viewModel.WaitForSortingAsync();
+        await slowLookupAsked.Task.WaitAsync(SlowCallTimeout);
 
         await viewModel.BuildTagIndexCommand.ExecuteAsync(null);
         await viewModel.WaitForSortingAsync();
@@ -2217,6 +2237,9 @@ public class GenerationGalleryViewModelTests : IDisposable
         var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
         await viewModel.LoadMediaCommand.ExecuteAsync(null);
         await viewModel.BuildTagIndexCommand.ExecuteAsync(null);
+        // The build ends by starting a filter pass it does not await; its publish re-emits TagCloud, so
+        // reading the cloud before that pass ends could catch it half-replaced (seen locally, 1 run in 8).
+        await viewModel.WaitForSortingAsync();
 
         viewModel.TagCloud.Should().HaveCount(3, "no filter shows the whole cloud");
 
@@ -2617,6 +2640,9 @@ public class GenerationGalleryViewModelTests : IDisposable
         var viewModel = CreateGalleryViewModel(galleryPath, tagIndex);
         viewModel.DialogService = mockDialog.Object;
         await viewModel.LoadMediaCommand.ExecuteAsync(null);
+        // With a non-empty index the load re-runs the filter pass without awaiting it; publishing after the
+        // delete would put the deleted item back into MediaItems.
+        await viewModel.WaitForSortingAsync();
         viewModel.TotalGalleryImageCount.Should().Be(2);
         viewModel.IndexedImageCount.Should().Be(2);
 
@@ -2653,6 +2679,9 @@ public class GenerationGalleryViewModelTests : IDisposable
         var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
         viewModel.DialogService = mockDialog.Object;
         await viewModel.LoadMediaCommand.ExecuteAsync(null);
+        // With a non-empty index the load re-runs the filter pass without awaiting it; publishing after the
+        // delete would put the deleted item back into MediaItems.
+        await viewModel.WaitForSortingAsync();
 
         await viewModel.DeleteImageCommand.ExecuteAsync(viewModel.MediaItems.Single());
         await viewModel.WaitForTagIndexPruneAsync();
@@ -2681,6 +2710,9 @@ public class GenerationGalleryViewModelTests : IDisposable
         var viewModel = CreateGalleryViewModel(galleryPath, mockTagIndex.Object);
         viewModel.DialogService = mockDialog.Object;
         await viewModel.LoadMediaCommand.ExecuteAsync(null);
+        // With a non-empty index the load re-runs the filter pass without awaiting it; publishing after the
+        // delete would put the deleted item back into MediaItems.
+        await viewModel.WaitForSortingAsync();
 
         await viewModel.DeleteImageCommand.ExecuteAsync(viewModel.MediaItems.Single());
         var act = async () => await viewModel.WaitForTagIndexPruneAsync();
@@ -2858,6 +2890,24 @@ public class GenerationGalleryViewModelTests : IDisposable
             tagIndexService: tagIndexService,
             taskTracker: taskTracker,
             favoritesService: favoritesService);
+    }
+
+    /// <summary>
+    /// Bounds the wait for a slow call to arrive, so a broken order fails the test instead of hanging it.
+    /// </summary>
+    private static readonly TimeSpan SlowCallTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// The first answer of a sequence that must go to the operation the test started first: hands out
+    /// <paramref name="slow"/> and signals <paramref name="asked"/>. The view model makes its tag-index calls
+    /// inside Task.Run, so two operations started one after the other can reach the index in either order on a
+    /// busy thread pool. A test awaits <paramref name="asked"/> before it starts the competing operation;
+    /// otherwise that operation can take the slow answer, wait on it, and deadlock the test (CI, 2026-12-06).
+    /// </summary>
+    private static Task<T> FirstCallGets<T>(TaskCompletionSource<T> slow, TaskCompletionSource asked)
+    {
+        asked.TrySetResult();
+        return slow.Task;
     }
 
     /// <summary>
