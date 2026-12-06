@@ -19,6 +19,41 @@ public static class SkiaPixels
     public static readonly SKSamplingOptions Sampling = new(SKCubicResampler.CatmullRom);
 
     /// <summary>
+    /// Opens an image file for reading. Returns null when the file cannot be opened or is not an
+    /// image. Use this instead of <c>SKCodec.Create(path)</c>: Skia opens the file with a handle that
+    /// child processes inherit, so a process started at that moment (ComfyUI, git, ffmpeg) keeps the
+    /// image locked against deleting and overwriting until it ends. .NET's handles are not inherited.
+    /// </summary>
+    public static SKCodec? OpenCodec(string path)
+    {
+        FileStream stream;
+        try
+        {
+            // ReadWrite sharing is what Skia uses too: a file that is still open for writing can be read.
+            stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+
+        // The codec owns the stream and closes it when it is disposed.
+        var codec = SKCodec.Create(stream);
+        if (codec is null) stream.Dispose();
+        return codec;
+    }
+
+    /// <summary>
+    /// Decodes an image file in its own colour type. Returns null when the file cannot be opened or
+    /// decoded. Use this instead of <c>SKBitmap.Decode(path)</c>, see <see cref="OpenCodec"/>.
+    /// </summary>
+    public static SKBitmap? Decode(string path)
+    {
+        using var codec = OpenCodec(path);
+        return codec is null ? null : SKBitmap.Decode(codec);
+    }
+
+    /// <summary>
     /// Decodes an image file into an unpremultiplied RGBA8888 bitmap. Throws when the file is not
     /// a decodable image, matching ImageSharp's <c>Image.Load</c>, which threw too.
     /// </summary>
@@ -93,7 +128,7 @@ public static class SkiaPixels
     {
         if (!File.Exists(path))
             return false;
-        using var codec = SKCodec.Create(path);
+        using var codec = OpenCodec(path);
         return codec is { FrameCount: > 1 };
     }
 
@@ -200,7 +235,7 @@ public static class SkiaPixels
     /// </summary>
     public static (int Width, int Height) ReadDimensions(string path)
     {
-        using var codec = SKCodec.Create(path)
+        using var codec = OpenCodec(path)
             ?? throw new InvalidDataException("The file is not a decodable image.");
         return (codec.Info.Width, codec.Info.Height);
     }

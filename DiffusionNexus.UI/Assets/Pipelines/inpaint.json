@@ -1,7 +1,7 @@
 {
   "id": "inpaint",
   "title": "Inpaint (Qwen-Image 2512)",
-  "description": "Repaint masked regions of an image locally with Qwen-Image 2512 + the InstantX inpainting ControlNet, rendered by the DiffusionNexus core. Paint your mask in the Image Editor's Inpaint tool.",
+  "description": "Repaint masked regions of an image locally with Qwen-Image 2512 + the InstantX inpainting ControlNet, rendered by the Legacy Engine Core. Paint your mask in the Image Editor's Inpaint tool.",
   "opensInImageEditor": true,
   "assets": [
     {

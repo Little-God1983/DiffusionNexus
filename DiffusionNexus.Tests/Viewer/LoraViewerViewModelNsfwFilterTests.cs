@@ -17,6 +17,7 @@ namespace DiffusionNexus.Tests.Viewer;
 /// gives is the LoRA's rating from then on, marked as changed by them with the original kept.
 /// </para>
 /// </summary>
+[Collection(DispatcherDrainCollection.Name)]
 public class LoraViewerViewModelNsfwFilterTests
 {
     private static ModelImage Image(string name, NsfwLevel level, int sortOrder = 0) => new()

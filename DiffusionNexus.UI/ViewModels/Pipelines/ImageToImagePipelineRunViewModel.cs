@@ -9,6 +9,7 @@ using DiffusionNexus.Domain.Services;
 using DiffusionNexus.Domain.Services.UnifiedLogging;
 using DiffusionNexus.Inference.Abstractions;
 using DiffusionNexus.Inference.StableDiffusionCpp;
+using DiffusionNexus.Service.Services.Imaging;
 using DiffusionNexus.UI.Models.Pipelines;
 using DiffusionNexus.UI.Services;
 using DiffusionNexus.UI.Services.Diffusion;
@@ -136,7 +137,7 @@ public sealed partial class ImageToImagePipelineRunViewModel : PipelineRunViewMo
         double width = 0, height = 0;
         try
         {
-            using var codec = SkiaSharp.SKCodec.Create(path);
+            using var codec = SkiaPixels.OpenCodec(path);
             if (codec is not null && codec.Info is { Width: > 0, Height: > 0 } info)
             {
                 width = info.Width;

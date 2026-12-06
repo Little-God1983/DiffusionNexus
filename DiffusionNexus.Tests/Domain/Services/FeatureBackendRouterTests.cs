@@ -93,7 +93,7 @@ public class FeatureBackendRouterTests
     public void WhenBackendsHaveDistinctKindsThenBothRemainResolvable()
     {
         var comfy = BackendMock(BackendKind.ComfyUI, "ComfyUI");
-        var local = BackendMock(BackendKind.LocalInference, "Diffusion Nexus Core");
+        var local = BackendMock(BackendKind.LocalInference, "Legacy Engine Core");
 
         var router = new FeatureBackendRouter(
             [comfy.Object, local.Object],
@@ -115,7 +115,7 @@ public class FeatureBackendRouterTests
     public void WhenRoutingIsNullThenDefaultRoutingIsUsed()
     {
         var comfy = BackendMock(BackendKind.ComfyUI, "ComfyUI");
-        var local = BackendMock(BackendKind.LocalInference, "Diffusion Nexus Core");
+        var local = BackendMock(BackendKind.LocalInference, "Legacy Engine Core");
 
         var router = new FeatureBackendRouter([comfy.Object, local.Object], routing: null);
 
@@ -131,7 +131,7 @@ public class FeatureBackendRouterTests
     public void WhenRoutingOverridesAFeatureThenTheOverriddenBackendAnswers()
     {
         var comfy = BackendMock(BackendKind.ComfyUI, "ComfyUI");
-        var local = BackendMock(BackendKind.LocalInference, "Diffusion Nexus Core");
+        var local = BackendMock(BackendKind.LocalInference, "Legacy Engine Core");
 
         var router = new FeatureBackendRouter(
             [comfy.Object, local.Object],

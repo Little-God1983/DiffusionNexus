@@ -1,3 +1,4 @@
+using DiffusionNexus.Domain.Models;
 using System;
 using System.Collections.Generic;
 using System.Threading;
@@ -7,6 +8,7 @@ using DiffusionNexus.Domain.Services;
 using DiffusionNexus.Domain.Services.UnifiedLogging;
 using DiffusionNexus.Inference.Abstractions;
 using DiffusionNexus.Inference.StableDiffusionCpp;
+using DiffusionNexus.Service.Services.Imaging;
 using DiffusionNexus.UI.Models.Pipelines;
 using DiffusionNexus.UI.Services;
 using DiffusionNexus.UI.Services.Diffusion;
@@ -70,8 +72,8 @@ public sealed partial class AnimeToRealPipelineRunViewModel : PipelineRunViewMod
         if (loras.Count == 0)
         {
             throw new InvalidOperationException(
-                "The Anime-To-Real LoRAs aren't on disk. Install them from Installer Manager → " +
-                "Diffusion Nexus Core → Workloads → the Pipelines tab.");
+                "The Anime-To-Real LoRAs aren't on disk. Install them from " +
+                $"{LegacyEngineCore.WorkloadsPath} → the \"{LegacyEngineCore.WorkflowsTab}\" tab.");
         }
 
         var (width, height) = ComputeOutputDimensions(inputPath);
@@ -116,7 +118,7 @@ public sealed partial class AnimeToRealPipelineRunViewModel : PipelineRunViewMod
         double width = 1024, height = 1024;
         try
         {
-            using var codec = SkiaSharp.SKCodec.Create(path);
+            using var codec = SkiaPixels.OpenCodec(path);
             if (codec is not null && codec.Info is { Width: > 0, Height: > 0 } info)
             {
                 width = info.Width;

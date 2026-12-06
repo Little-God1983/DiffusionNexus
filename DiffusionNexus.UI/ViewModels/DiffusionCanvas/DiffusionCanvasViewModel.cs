@@ -1,3 +1,4 @@
+using DiffusionNexus.Domain.Models;
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Linq;
@@ -10,6 +11,7 @@ using DiffusionNexus.Domain.Services.UnifiedLogging;
 using DiffusionNexus.Inference.Abstractions;
 using DiffusionNexus.Inference.Models;
 using DiffusionNexus.Inference.StableDiffusionCpp;
+using DiffusionNexus.Service.Services.Imaging;
 using DiffusionNexus.UI.DiffusionCanvas;
 using DiffusionNexus.UI.Services.Diffusion;
 using DiffusionNexus.UI.Services.Lora;
@@ -420,7 +422,7 @@ public partial class DiffusionCanvasViewModel : ObservableObject, IDisposable
     /// <summary>Backends the canvas can generate with, each carrying what it honours.</summary>
     public ObservableCollection<CanvasBackendOption> AvailableBackends { get; } =
     [
-        new(CanvasBackendKeys.Local, "Diffusion Nexus Core (local)", StableDiffusionCppBackend.LocalCapabilities),
+        new(CanvasBackendKeys.Local, LegacyEngineCore.Name + " (local)", StableDiffusionCppBackend.LocalCapabilities),
         new(CanvasBackendKeys.Engine, "Diffusion Nexus Engine (ComfyUI)", ManagedComfyUiBackend.EngineCapabilities)
     ];
 
@@ -950,7 +952,7 @@ public partial class DiffusionCanvasViewModel : ObservableObject, IDisposable
                 {
                     BackendUnavailableMessage =
                         "No runnable models were found under the model roots. Install a pipeline's models from " +
-                        "Installer Manager → Diffusion Nexus Core → Workloads.";
+                        LegacyEngineCore.WorkloadsPath + ".";
                 }
                 else
                 {
@@ -1438,7 +1440,7 @@ public partial class DiffusionCanvasViewModel : ObservableObject, IDisposable
                 {
                     EmitInfo(string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Diffusion Nexus Core runs a masked image at denoise {StableDiffusionCppBackend.MaxMaskedStrength:0.00} at most: at 1.00 it does not encode the image to keep."));
+                        $"The {LegacyEngineCore.Name} runs a masked image at denoise {StableDiffusionCppBackend.MaxMaskedStrength:0.00} at most: at 1.00 it does not encode the image to keep."));
                 }
             }
             if (regionImagePath is not null && maskImagePath is null)
@@ -1746,7 +1748,7 @@ public partial class DiffusionCanvasViewModel : ObservableObject, IDisposable
         // received (flattened onto the neutral fill), so it is the "original" the result must match.
         try
         {
-            using var original = SKBitmap.Decode(regionImagePath);
+            using var original = SkiaPixels.Decode(regionImagePath);
             if (original is null || original.Width != width || original.Height != height)
             {
                 EmitWarning("The region could not be re-read, so the kept pixels will come back as the backend returns them.");

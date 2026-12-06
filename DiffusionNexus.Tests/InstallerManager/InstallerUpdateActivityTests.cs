@@ -19,8 +19,8 @@ public sealed class InstallerUpdateActivityTests
     private readonly InstallActivity _activity = new();
     private readonly Mock<IInstallerUpdateService> _updates = new();
 
-    private InstallerManagerViewModel Vm() => new(
-        new Mock<IDialogService>().Object, new Mock<IUnitOfWork>().Object, new PackageProcessManager(),
+    private InstallerManagerViewModel Vm(IUnitOfWork? unitOfWork = null) => new(
+        new Mock<IDialogService>().Object, unitOfWork ?? new Mock<IUnitOfWork>().Object, new PackageProcessManager(),
         new Mock<IDatasetEventAggregator>().Object, new Mock<ICatalog>().Object,
         new Mock<IConfigurationCheckerService>().Object, new Mock<IWorkloadInstallService>().Object,
         [_updates.Object], new Mock<IUnifiedLogger>().Object, installActivity: _activity);
@@ -47,6 +47,34 @@ public sealed class InstallerUpdateActivityTests
 
         seen.Should().Be("ComfyUI");
         _activity.Running.Should().BeNull();
+    }
+
+    /// <summary>#689: the code moved even when the packages failed, so the card must not keep the old version.</summary>
+    [Theory]
+    [InlineData(true, "bbbbbbb", "bbbbbbb", false)]
+    [InlineData(false, "bbbbbbb", "bbbbbbb", true)]
+    [InlineData(false, null, "aaaaaaa", true)]
+    public async Task The_version_the_code_is_at_is_stored_also_when_the_update_failed(
+        bool success, string? newHash, string expectedVersion, bool expectedStillAvailable)
+    {
+        var entity = new InstallerPackage
+        {
+            Id = 1, Name = "ComfyUI", Type = InstallerType.ComfyUI, InstallationPath = @"C:\ComfyUI",
+            ExecutablePath = null, Version = "aaaaaaa", Branch = "main", IsUpdateAvailable = true
+        };
+        var unitOfWork = new Mock<IUnitOfWork>();
+        unitOfWork.Setup(u => u.InstallerPackages.GetByIdAsync(1, It.IsAny<CancellationToken>())).ReturnsAsync(entity);
+        _updates.Setup(u => u.UpdateAsync(It.IsAny<string>(), It.IsAny<IProgress<string>?>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new UpdateResult(success, newHash, "result"));
+        var card = new InstallerPackageCardViewModel(entity);
+
+        await Vm(unitOfWork.Object).OnUpdateRequestedAsync(card);
+
+        entity.Version.Should().Be(expectedVersion);
+        card.VersionDisplay.Should().Contain(expectedVersion);
+        entity.IsUpdateAvailable.Should().Be(expectedStillAvailable);
+        card.IsUpdateAvailable.Should().Be(expectedStillAvailable);
+        unitOfWork.Verify(u => u.SaveChangesAsync(It.IsAny<CancellationToken>()), newHash is null ? Times.Never : Times.Once);
     }
 
     // Review M9: a throwing "update started" subscriber left the activity running for the session,

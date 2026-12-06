@@ -22,6 +22,9 @@ namespace DiffusionNexus.Tests.Viewer;
 /// untouched, and drive <see cref="CivitaiBrowserViewModel.CanReset"/> so the button greys out
 /// once the bar is already at rest.
 /// </summary>
+// A search waits on the shared headless dispatcher; a class that pumps RunJobs in parallel would
+// carry on with the search DirtyEverything started, and it would count as one of Reset.
+[Collection(DispatcherDrainCollection.Name)]
 public sealed class CivitaiBrowserFilterResetTests
 {
     private static (CivitaiBrowserViewModel Vm, ObservableCollection<BaseModelFilterItem> Source) CreateVm(

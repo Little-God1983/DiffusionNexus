@@ -12,6 +12,7 @@ using DiffusionNexus.Domain.Models;
 using DiffusionNexus.Domain.Services;
 using DiffusionNexus.Service.Services.DatasetQuality;
 using DiffusionNexus.Service.Services.DatasetQuality.ImageAnalysis;
+using DiffusionNexus.Service.Services.Imaging;
 using DiffusionNexus.UI.Services;
 using DiffusionNexus.UI.Utilities;
 using Microsoft.Extensions.DependencyInjection;
@@ -2377,7 +2378,7 @@ public partial class DatasetManagementViewModel : ObservableObject, IDialogServi
     /// </summary>
     private static void ConvertPngToJpeg(string sourcePath, string destPath, int quality = 95)
     {
-        using var bitmap = SkiaSharp.SKBitmap.Decode(sourcePath);
+        using var bitmap = SkiaPixels.Decode(sourcePath);
         using var image = SkiaSharp.SKImage.FromBitmap(bitmap);
         using var data = image.Encode(SkiaSharp.SKEncodedImageFormat.Jpeg, quality);
         using var stream = File.OpenWrite(destPath);

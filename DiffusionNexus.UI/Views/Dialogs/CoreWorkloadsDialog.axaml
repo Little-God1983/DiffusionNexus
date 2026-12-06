@@ -3,12 +3,13 @@
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:vm="using:DiffusionNexus.UI.ViewModels"
+        xmlns:models="using:DiffusionNexus.Domain.Models"
         xmlns:dialogs="using:DiffusionNexus.UI.Views.Dialogs"
         xmlns:diffusion="using:DiffusionNexus.UI.Services.Diffusion"
         mc:Ignorable="d" d:DesignWidth="800" d:DesignHeight="560"
         x:Class="DiffusionNexus.UI.Views.Dialogs.CoreWorkloadsDialog"
         x:DataType="vm:CoreWorkloadsViewModel"
-        Title="Diffusion Nexus Core — Workloads"
+        Title="{x:Static models:LegacyEngineCore.WorkloadsTitle}"
         Width="820" Height="560"
         WindowStartupLocation="CenterOwner"
         Background="#1E1E1E">
@@ -38,7 +39,7 @@
 
     <Grid Margin="16" RowDefinitions="Auto,*,Auto">
         <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto,Auto" Margin="0,0,0,8">
-            <TextBlock Grid.Column="0" Text="Legacy Engine Core (Deprecated)" FontSize="18" FontWeight="Bold"
+            <TextBlock Grid.Column="0" Text="{x:Static models:LegacyEngineCore.TileName}" FontSize="18" FontWeight="Bold"
                        Foreground="White" VerticalAlignment="Center"/>
             <TextBlock Grid.Column="2" Text="Download to:" Foreground="#AAAAAA"
                        VerticalAlignment="Center" Margin="16,0,8,0"
@@ -57,7 +58,7 @@
 
         <TabControl Grid.Row="1">
             <!-- Workflows tab -->
-            <TabItem Header="Workflows">
+            <TabItem Header="{x:Static models:LegacyEngineCore.WorkflowsTab}">
                 <DataGrid ItemsSource="{Binding Pipelines}"
                           AutoGenerateColumns="False"
                           IsReadOnly="True"
@@ -93,7 +94,7 @@
             </TabItem>
 
             <!-- Captioning Models tab -->
-            <TabItem Header="Captioning Models">
+            <TabItem Header="{x:Static models:LegacyEngineCore.CaptioningModelsTab}">
                 <dialogs:CaptioningModelsView DataContext="{Binding Captioning}" Margin="0,8,0,0"/>
             </TabItem>
         </TabControl>

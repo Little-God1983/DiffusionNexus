@@ -1,3 +1,4 @@
+using DiffusionNexus.Service.Services.Imaging;
 using DiffusionNexus.UI.ImageEditor;
 using DiffusionNexus.UI.ImageEditor.Services;
 using FluentAssertions;
@@ -61,8 +62,8 @@ public class ImageEditorCoreTransparencyTests : IDisposable
         var path = Path.Combine(_tempDir.FullName, "export.jpg");
         _sut.SaveImage(path, SKEncodedImageFormat.Jpeg, 95, fillColor).Should().BeTrue();
 
-        using var decoded = SKBitmap.Decode(path);
-        return decoded.GetPixel(x, y);
+        using var decoded = SkiaPixels.Decode(path);
+        return decoded!.GetPixel(x, y);
     }
 
     [Fact]

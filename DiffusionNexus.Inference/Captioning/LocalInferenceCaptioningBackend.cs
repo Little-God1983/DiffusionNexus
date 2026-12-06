@@ -1,3 +1,4 @@
+using DiffusionNexus.Domain.Models;
 using DiffusionNexus.Domain.Services;
 using Serilog;
 
@@ -23,7 +24,7 @@ public sealed class LocalInferenceCaptioningBackend : ICaptioningBackend
     }
 
     /// <inheritdoc />
-    public string DisplayName => "Diffusion Nexus Core";
+    public string DisplayName => LegacyEngineCore.Name;
 
     /// <inheritdoc />
     public IReadOnlyList<string> MissingRequirements => [];

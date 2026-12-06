@@ -8,8 +8,9 @@ namespace DiffusionNexus.UI.Services.Distiller;
 
 /// <summary>
 /// Recovers generation parameters from a ComfyUI "prompt"-chunk graph (the resolved API prompt,
-/// NOT the editor "workflow" graph). Faithful C# port of
-/// ComfyUI-AI2Go-Utils/nodes/civitai_metadata/tracer.py; see comfyui-metadata-extraction-for-csharp.md.
+/// NOT the editor "workflow" graph). C# port of ComfyUI-IntoTheLatent-Utils (formerly ComfyUI-AI2Go-Utils)
+/// nodes/civitai_metadata/tracer.py; see comfyui-metadata-extraction-for-csharp.md. The prompt walk follows
+/// the pack's _find_clip_encode (#670, #672); other differences are marked where they are.
 /// Using the API prompt is what makes rgthree Power Lora / Lora Stack detection tractable.
 /// </summary>
 internal static class ComfyUiPromptTracer
@@ -32,36 +33,93 @@ internal static class ComfyUiPromptTracer
         ["UnetLoaderGGUFAdvanced"] = ("unet_name", "diffusion_models"),
     };
 
+    // The modular samplers keep their settings on nodes wired into them (#673): SamplerCustomAdvanced takes a
+    // guider (prompts, cfg, model), noise (RandomNoise: seed), sampler (KSamplerSelect: sampler_name) and sigmas
+    // (BasicScheduler: steps, scheduler, denoise); SamplerCustom wires only the last two. Guider class -> its
+    // (positive, negative, cfg) inputs; null = none, because it runs without CFG. Other guiders (PerpNegGuider,
+    // custom ones) use the CFGGuider names. DualCFGGuider's scale against the negative (A1111's "CFG scale") is
+    // cfg_cond2_negative; cfg_conds is cond1 vs cond2.
+    private static readonly Dictionary<string, (string Positive, string? Negative, string? Cfg)> GuiderInputs =
+        new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["CFGGuider"] = ("positive", "negative", "cfg"),
+        ["DualCFGGuider"] = ("cond1", "negative", "cfg_cond2_negative"),
+        ["BasicGuider"] = ("conditioning", null, null),
+    };
+
+    private static readonly (string Positive, string? Negative, string? Cfg) DefaultGuiderInputs = ("positive", "negative", "cfg");
+
+    // Core sampler / scheduler nodes that say what runs by their class, not a sampler_name / scheduler widget
+    // (#675; the *_gpu noise-device variants share their CPU name's A1111 label).
+    private static readonly Dictionary<string, string> SamplerNodeNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["SamplerEulerAncestral"] = "euler_ancestral",
+        ["SamplerEulerAncestralCFGPP"] = "euler_ancestral_cfg_pp",
+        ["SamplerEulerCFGpp"] = "euler_cfg_pp",
+        ["SamplerLMS"] = "lms",
+        ["SamplerDPMPP_2S_Ancestral"] = "dpmpp_2s_ancestral",
+        ["SamplerDPMPP_SDE"] = "dpmpp_sde",
+        ["SamplerDPMPP_2M_SDE"] = "dpmpp_2m_sde",
+        ["SamplerDPMPP_3M_SDE"] = "dpmpp_3m_sde",
+        ["SamplerDPMAdaptative"] = "dpm_adaptive",
+        ["SamplerER_SDE"] = "er_sde",
+        ["SamplerSASolver"] = "sa_solver",
+        ["SamplerSEEDS2"] = "seeds_2",
+        ["SamplerLCM"] = "lcm",
+    };
+
+    // Model-specific schedulers (Flux2Scheduler, LTXVScheduler, ...) name no known schedule and stay unnamed.
+    private static readonly Dictionary<string, string> SchedulerNodeNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["KarrasScheduler"] = "karras",
+        ["ExponentialScheduler"] = "exponential",
+        ["PolyexponentialScheduler"] = "polyexponential",
+        ["LaplaceScheduler"] = "laplace",
+        ["BetaSamplingScheduler"] = "beta",
+        ["AlignYourStepsScheduler"] = "align_your_steps",
+    };
+
+    // Flux's built-in ("distilled") guidance sits on the positive conditioning, not on the sampler (#674); it is
+    // written as Forge's "Distilled CFG Scale". FluxDisableGuidance turns it off.
+    private static readonly HashSet<string> GuidanceClasses = new(StringComparer.OrdinalIgnoreCase)
+    { "FluxGuidance", "CLIPTextEncodeFlux" };
+
+    private static readonly JsonElement NoInputs = JsonDocument.Parse("{}").RootElement.Clone();
+
     public static ImageGenerationData Trace(
         Dictionary<string, JsonElement> graph, string? fileName, int width, int height)
     {
         var startId = PickSamplerId(graph);
-        if (startId is null || !TryNode(graph, startId, out _, out var s))
+        if (startId is null || !TryNode(graph, startId, out var samplerClass, out var s))
             return new ImageGenerationData { FileName = fileName, Width = width, Height = height, HasData = false };
 
-        int? steps = ReadInt(s, "steps");
-        double? cfg = ReadDouble(s, "cfg");
-        long? seed = ReadLong(s, "seed") ?? ReadLong(s, "noise_seed");
-        string? samplerName = ReadString(s, "sampler_name");
-        string? scheduler = ReadString(s, "scheduler");
-        double? denoise = ReadDouble(s, "denoise");
+        // SamplerCustomAdvanced keeps the prompts, cfg and model on its guider; every other sampler on itself.
+        var (holderClass, holder) = Holder(graph, samplerClass, s);
+        var names = GuiderInputs.GetValueOrDefault(holderClass, DefaultGuiderInputs);
 
-        // SamplerCustom / SamplerCustomAdvanced keep sampler_name/scheduler/steps on separate
-        // KSamplerSelect / BasicScheduler nodes wired into the sampler/sigmas link inputs — follow them
-        // so these graphs don't come out with an empty sampler.
-        samplerName ??= FollowLinkedString(graph, s, "sampler", "sampler_name");
-        scheduler ??= FollowLinkedString(graph, s, "sigmas", "scheduler");
-        steps ??= FollowLinkedInt(graph, s, "sigmas", "steps");
+        // Each settings node is found once and all its fields are read from it, so SplitSigmasDenoise's own
+        // denoise (a split point) is never taken for the scheduler's.
+        var (schedulerClass, sched) = SettingsNode(graph, s, "sigmas", "steps");
+        var (selectClass, select) = SettingsNode(graph, s, "sampler", "sampler_name", SamplerNodeNames);
+        var (_, noise) = SettingsNode(graph, s, "noise", "noise_seed");
 
-        // A "Sampler Selector"/KSamplerSelect wired into a plain KSampler's sampler_name input
-        // (a link, not a literal) — follow it so the graph doesn't come out with an empty sampler.
-        samplerName ??= FollowLinkedString(graph, s, "sampler_name", "sampler_name");
+        int? steps = SettingInt(graph, s, "steps") ?? SettingInt(graph, sched, "steps");
+        double? cfg = names.Cfg is null ? null : ReadDouble(holder, names.Cfg);
+        long? seed = ReadLong(s, "seed") ?? ReadLong(s, "noise_seed") ?? ReadLong(noise, "noise_seed");
+        string? samplerName = SettingString(graph, s, "sampler_name") ?? SettingString(graph, select, "sampler_name")
+            ?? SamplerNodeNames.GetValueOrDefault(selectClass);
+        string? scheduler = SettingString(graph, s, "scheduler") ?? SettingString(graph, sched, "scheduler")
+            ?? SchedulerNodeNames.GetValueOrDefault(schedulerClass);
+        double? denoise = ReadDouble(s, "denoise") ?? ReadDouble(sched, "denoise");
 
-        string? positive = ResolvePrompt(graph, s, "positive");
-        string? negative = ResolvePrompt(graph, s, "negative");
+        string? positive = ResolvePrompt(graph, holder, names.Positive, "positive", out _);
+        var negativeZeroed = false;
+        // A guider without CFG (BasicGuider) has no negative at all.
+        string? negative = names.Negative is null ? null : ResolvePrompt(graph, holder, names.Negative, "negative", out negativeZeroed);
+        double? guidance = FindGuidance(graph, holder, names.Positive);
 
         var loras = new List<LoraInfo>();
-        string? checkpoint = WalkModelChain(graph, s, loras);
+        string? checkpoint = WalkModelChain(graph, holder, loras);
         loras.Reverse(); // collected sampler-first; load order is checkpoint-first
 
         var hasData = positive is not null || negative is not null || checkpoint is not null
@@ -72,7 +130,8 @@ internal static class ComfyUiPromptTracer
             FileName = fileName, Width = width, Height = height,
             PositivePrompt = positive, NegativePrompt = negative, Checkpoint = checkpoint,
             Loras = loras, SamplerName = samplerName, Scheduler = scheduler,
-            Steps = steps, Seed = seed, Cfg = cfg, Denoise = denoise, HasData = hasData,
+            Steps = steps, Seed = seed, Cfg = cfg, Guidance = guidance, Denoise = denoise, HasData = hasData,
+            NegativeZeroedOut = negativeZeroed,
         };
     }
 
@@ -137,12 +196,14 @@ internal static class ComfyUiPromptTracer
     }
 
     // ── prompts (§3.3) ──────────────────────────────────────────────────────────
-    private static string? ResolvePrompt(Dictionary<string, JsonElement> graph, JsonElement sampler, string key)
+    // input: the holder's conditioning input (the guider names it "conditioning" or "cond1" for the positive);
+    // side: the conditioning it carries, "positive" or "negative".
+    private static string? ResolvePrompt(Dictionary<string, JsonElement> graph, JsonElement holder, string input, string side, out bool zeroed)
     {
-        if (!sampler.TryGetProperty(key, out var v) || !IsLink(v)) return null;
+        zeroed = false;
+        if (!holder.TryGetProperty(input, out var v) || !IsLink(v)) return null;
 
-        var encId = BfsBackward(graph, OriginId(v),
-            cls => cls.Contains("CLIPTextEncode", StringComparison.OrdinalIgnoreCase));
+        var encId = FindEncoder(graph, OriginId(v), side, out zeroed);
         if (encId is null || !TryNode(graph, encId, out _, out var enc)) return null;
 
         if (!enc.TryGetProperty("text", out var text)) return null;
@@ -160,6 +221,87 @@ internal static class ComfyUiPromptTracer
             foreach (var prop in src.EnumerateObject())
                 if (prop.Value.ValueKind == JsonValueKind.String)
                     return prop.Value.GetString();
+        }
+        return null;
+    }
+
+    // BFS from a sampler's positive/negative to its CLIPTextEncode, as the pack's _find_clip_encode (#670, #672).
+    // A ConditioningZeroOut has no text (behind it sits the encode it zeroes), and conditioning never passes a
+    // sampler, so the walk stops at both. A text encoder it can't read (a class with "TextEncode" in its name, or
+    // a node with a wired clip input) or a missing node makes the prompt unknown. zeroed: no encoder was found,
+    // a zero-out was reached and nothing unknown was, so the prompt is known to be empty. Other leaves (LoadImage,
+    // VAE loaders behind latent or image inputs) say nothing about the text.
+    private static string? FindEncoder(Dictionary<string, JsonElement> graph, string startId, string key, out bool zeroed)
+    {
+        zeroed = false;
+        var reachedZeroOut = false;
+        var unknown = false;
+        var seen = new HashSet<string>();
+        var queue = new Queue<string>();
+        queue.Enqueue(startId);
+        while (queue.Count > 0)
+        {
+            var id = queue.Dequeue();
+            if (!seen.Add(id)) continue;
+            if (!TryNode(graph, id, out var cls, out var ins))
+            {
+                unknown = true;
+                continue;
+            }
+            if (cls.Contains("CLIPTextEncode", StringComparison.OrdinalIgnoreCase)) return id;
+            if (cls.Equals("ConditioningZeroOut", StringComparison.OrdinalIgnoreCase))
+            {
+                reachedZeroOut = true;
+                continue;
+            }
+            if (SamplerClasses.Contains(cls)) continue; // reached through a latent input
+            if (cls.Contains("TextEncode", StringComparison.OrdinalIgnoreCase)
+                || (ins.TryGetProperty("clip", out var clip) && IsLink(clip)))
+            {
+                unknown = true;
+                continue;
+            }
+            foreach (var link in ConditioningLinks(ins, key)) queue.Enqueue(OriginId(link));
+        }
+        zeroed = reachedZeroOut && !unknown;
+        return null;
+    }
+
+    // The links a conditioning walk follows out of a node (the pack's _conditioning_links): its inputs named
+    // `side` or `side_*` (WanImageToVideo's negative, PairConditioning*'s negative_NEW / negative_A) if any is
+    // linked, else every other linked input but the other side's, so a negative never walks into the positive.
+    private static List<JsonElement> ConditioningLinks(JsonElement ins, string side)
+    {
+        var other = side == "positive" ? "negative" : "positive";
+        var own = ins.EnumerateObject().Where(p => IsSide(p.Name, side) && IsLink(p.Value)).Select(p => p.Value).ToList();
+        return own.Count > 0
+            ? own
+            : ins.EnumerateObject().Where(p => !IsSide(p.Name, other) && IsLink(p.Value)).Select(p => p.Value).ToList();
+    }
+
+    private static bool IsSide(string input, string side) =>
+        input == side || input.StartsWith(side + "_", StringComparison.Ordinal);
+
+    // Flux's built-in guidance on the positive path (the pack's _find_guidance, #674): the nearest FluxGuidance /
+    // CLIPTextEncodeFlux guidance. Null when there is none, when FluxDisableGuidance comes first, or when it is
+    // wired. The walk follows the same inputs as the prompt walk and stops at CLIPTextEncode and samplers.
+    private static double? FindGuidance(Dictionary<string, JsonElement> graph, JsonElement holder, string input)
+    {
+        if (!holder.TryGetProperty(input, out var link) || !IsLink(link)) return null;
+
+        var seen = new HashSet<string>();
+        var queue = new Queue<string>();
+        queue.Enqueue(OriginId(link));
+        while (queue.Count > 0)
+        {
+            var id = queue.Dequeue();
+            if (!seen.Add(id)) continue;
+            if (!TryNode(graph, id, out var cls, out var ins)) continue;
+            if (GuidanceClasses.Contains(cls)) return ReadDouble(ins, "guidance");
+            if (cls.Equals("FluxDisableGuidance", StringComparison.OrdinalIgnoreCase)) return null;
+            // Only a plain CLIPTextEncode ends the walk, as in the pack: CLIPTextEncodeControlnet passes its conditioning on.
+            if (cls.Equals("CLIPTextEncode", StringComparison.OrdinalIgnoreCase) || SamplerClasses.Contains(cls)) continue;
+            foreach (var next in ConditioningLinks(ins, "positive")) queue.Enqueue(OriginId(next));
         }
         return null;
     }
@@ -214,23 +356,20 @@ internal static class ComfyUiPromptTracer
         }
     }
 
-    // ── SamplerCustom follow-through (KSamplerSelect / BasicScheduler) ───────────
-    private static string? FollowLinkedString(Dictionary<string, JsonElement> graph, JsonElement node, string linkKey, string fieldKey)
-    {
-        var v = FollowLinkedField(graph, node, linkKey, fieldKey);
-        return v is { ValueKind: JsonValueKind.String } ? v.Value.GetString() : null;
-    }
+    // ── modular samplers: guider and settings nodes (#673, #675) ────────────────
+    // The node holding the prompts, cfg and model: SamplerCustomAdvanced's guider, else the sampler itself.
+    private static (string Class, JsonElement Inputs) Holder(Dictionary<string, JsonElement> graph, string samplerClass, JsonElement sampler) =>
+        sampler.TryGetProperty("guider", out var link) && IsLink(link) && TryNode(graph, OriginId(link), out var cls, out var ins)
+            ? (cls, ins)
+            : (samplerClass, sampler);
 
-    private static int? FollowLinkedInt(Dictionary<string, JsonElement> graph, JsonElement node, string linkKey, string fieldKey)
+    // BFS back from node[linkKey] to the nearest node that has a `key` input or is one of `classes` (the pack's
+    // _settings_node): KSamplerSelect or a dedicated sampler node behind sampler, the scheduler behind sigmas,
+    // RandomNoise behind noise. Never reads past a sampler: an earlier stage's settings are not this one's.
+    private static (string Class, JsonElement Inputs) SettingsNode(Dictionary<string, JsonElement> graph, JsonElement node,
+        string linkKey, string key, IReadOnlyDictionary<string, string>? classes = null)
     {
-        var v = FollowLinkedField(graph, node, linkKey, fieldKey);
-        return v is { ValueKind: JsonValueKind.Number } && v.Value.TryGetInt32(out var i) ? i : null;
-    }
-
-    // Follows node[linkKey] (a link) backward to the nearest node carrying a literal fieldKey.
-    private static JsonElement? FollowLinkedField(Dictionary<string, JsonElement> graph, JsonElement node, string linkKey, string fieldKey)
-    {
-        if (!node.TryGetProperty(linkKey, out var link) || !IsLink(link)) return null;
+        if (!node.TryGetProperty(linkKey, out var link) || !IsLink(link)) return ("", NoInputs);
 
         var seen = new HashSet<string>();
         var queue = new Queue<string>();
@@ -239,20 +378,29 @@ internal static class ComfyUiPromptTracer
         {
             var id = queue.Dequeue();
             if (!seen.Add(id)) continue;
-            if (!TryNode(graph, id, out _, out var ins)) continue;
-            if (ins.TryGetProperty(fieldKey, out var val) && !IsLink(val)) return val;
+            if (!TryNode(graph, id, out var cls, out var ins) || SamplerClasses.Contains(cls)) continue;
+            if (ins.TryGetProperty(key, out _) || classes?.ContainsKey(cls) == true) return (cls, ins);
             foreach (var prop in ins.EnumerateObject())
                 if (IsLink(prop.Value)) queue.Enqueue(OriginId(prop.Value));
         }
-        return null;
+        return ("", NoInputs);
     }
+
+    // A setting read literally, or, when the input is a link, from the nearest node behind it with that input:
+    // Image Saver's "Sampler Selector" / "Scheduler Selector" wired into a KSampler, KSamplerSelect or
+    // BasicScheduler. Differs from tracer.py, which reads literals only and would leave these graphs empty.
+    private static string? SettingString(Dictionary<string, JsonElement> graph, JsonElement node, string key) =>
+        ReadString(node, key) ?? ReadString(SettingsNode(graph, node, key, key).Inputs, key);
+
+    private static int? SettingInt(Dictionary<string, JsonElement> graph, JsonElement node, string key) =>
+        ReadInt(node, key) ?? ReadInt(SettingsNode(graph, node, key, key).Inputs, key);
 
     private static int LinkSlot(JsonElement link) => link[1].TryGetInt32(out var i) ? i : 0;
 
     // ── model chain + LoRAs (§3.4–3.5) ──────────────────────────────────────────
-    private static string? WalkModelChain(Dictionary<string, JsonElement> graph, JsonElement sampler, List<LoraInfo> loras)
+    private static string? WalkModelChain(Dictionary<string, JsonElement> graph, JsonElement holder, List<LoraInfo> loras)
     {
-        if (!sampler.TryGetProperty("model", out var link) || !IsLink(link)) return null;
+        if (!holder.TryGetProperty("model", out var link) || !IsLink(link)) return null;
 
         string? current = OriginId(link);
         var seen = new HashSet<string>();

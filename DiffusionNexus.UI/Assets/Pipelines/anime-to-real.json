@@ -1,7 +1,7 @@
 {
   "id": "anime-to-real",
   "title": "Anime-To-Real",
-  "description": "Convert anime-style images into photorealistic renders using FLUX.2-klein, rendered locally by the DiffusionNexus core.",
+  "description": "Convert anime-style images into photorealistic renders using FLUX.2-klein, rendered locally by the Legacy Engine Core.",
   "icon": "Icons/anime-to-real.jpg",
   "assets": [
     {

@@ -1,4 +1,5 @@
 using DiffusionNexus.Domain.Enums;
+using DiffusionNexus.Domain.Models;
 using DiffusionNexus.Domain.Services;
 using DiffusionNexus.Inference;
 using DiffusionNexus.Inference.Abstractions;
@@ -61,7 +62,7 @@ public class LocalInferenceFeatureBackendTests
         var backend = new LocalInferenceFeatureBackend();
 
         backend.Kind.Should().Be(BackendKind.LocalInference);
-        backend.DisplayName.Should().Be("Diffusion Nexus Core");
+        backend.DisplayName.Should().Be(LegacyEngineCore.Name);
     }
 
     #endregion
@@ -78,7 +79,7 @@ public class LocalInferenceFeatureBackendTests
         result.IsReady.Should().BeFalse();
         result.IsBackendOnline.Should().BeFalse();
         result.Backend.Should().Be(BackendKind.LocalInference);
-        result.ActiveBackendName.Should().Be("Diffusion Nexus Core");
+        result.ActiveBackendName.Should().Be(LegacyEngineCore.Name);
         result.MissingRequirements.Should().ContainSingle()
             .Which.Should().Be("Local captioning backend is not registered.");
         result.Warnings.Should().BeEmpty();
@@ -273,7 +274,7 @@ public class LocalInferenceFeatureBackendTests
 
         result.IsReady.Should().BeFalse();
         result.IsBackendOnline.Should().BeFalse();
-        result.ActiveBackendName.Should().Be("Diffusion Nexus Core");
+        result.ActiveBackendName.Should().Be(LegacyEngineCore.Name);
         result.MissingRequirements.Should().ContainSingle()
             .Which.Should().Contain("does not handle feature");
     }
@@ -290,7 +291,7 @@ public class LocalInferenceFeatureBackendTests
 
         result.IsReady.Should().BeFalse();
         result.IsBackendOnline.Should().BeFalse();
-        result.ActiveBackendName.Should().Be("Diffusion Nexus Core");
+        result.ActiveBackendName.Should().Be(LegacyEngineCore.Name);
         result.MissingRequirements.Should().ContainSingle()
             .Which.Should().Be("Local readiness check failed: llama.dll");
     }

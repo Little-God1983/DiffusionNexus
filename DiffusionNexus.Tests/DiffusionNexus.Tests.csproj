@@ -55,12 +55,27 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The workflow descriptions, which are shown on screen. -->
+    <None Include="..\DiffusionNexus.UI\Assets\Pipelines\anime-to-real.json" Link="TestData\Pipelines\anime-to-real.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\DiffusionNexus.UI\Assets\Pipelines\image-to-image.json" Link="TestData\Pipelines\image-to-image.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\DiffusionNexus.UI\Assets\Pipelines\inpaint.json" Link="TestData\Pipelines\inpaint.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\DiffusionNexus.UI\Assets\Pipelines\qwen-image-2512.json" Link="TestData\Pipelines\qwen-image-2512.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="..\DiffusionNexus.UI\Assets\Pipelines\batch-metadata-distiller.json" Link="TestData\batch-metadata-distiller.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Include="..\DiffusionNexus.UI\Assets\Pipelines\Krea2-Text2Image-API.json" Link="TestData\Krea2-Text2Image-API.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <!-- #628: text chunks of Civitai image 143992601 (Power Lora Loader graph + A1111 parameters). -->
+    <None Include="Viewer\TestData\CivitaiRecipe\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>
