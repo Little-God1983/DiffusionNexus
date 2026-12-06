@@ -296,16 +296,25 @@ public sealed class RecipeStoreTests : IDisposable
         _store.Save(Recipe(3), PastedAt);
         var json = Path.Combine(_store.FolderFor(3), "recipe.json");
         var held = new FileStream(json, FileMode.Open, FileAccess.Read, FileShare.Read);
-        var release = Task.Run(async () =>
+        // A dedicated thread, not Task.Run + Task.Delay: on a busy CI runner the thread pool started the release
+        // late, the file stayed held past the store's whole retry window (under a second) and the test failed.
+        var release = new Thread(() =>
         {
-            await Task.Delay(100);
+            Thread.Sleep(100);
             held.Dispose();
-        });
+        }) { IsBackground = true };
+        release.Start();
 
         var act = () => _store.SetKept([3], true);
 
-        act.Should().NotThrow();
-        release.Wait();
+        try
+        {
+            act.Should().NotThrow();
+        }
+        finally
+        {
+            release.Join();
+        }
         _store.TryLoad(3)!.Saved!.Kept.Should().BeTrue();
     }
 
