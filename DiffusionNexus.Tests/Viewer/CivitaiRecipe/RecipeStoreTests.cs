@@ -296,11 +296,20 @@ public sealed class RecipeStoreTests : IDisposable
         _store.Save(Recipe(3), PastedAt);
         var json = Path.Combine(_store.FolderFor(3), "recipe.json");
         var held = new FileStream(json, FileMode.Open, FileAccess.Read, FileShare.Read);
-        // A dedicated thread, not Task.Run + Task.Delay: on a busy CI runner the thread pool started the release
-        // late, the file stayed held past the store's whole retry window (under a second) and the test failed.
+        // The hold is let go shortly after the store starts writing (recipe.json.tmp appears just before the first
+        // move), on a dedicated thread. The old Task.Run + Task.Delay(100) release was started late by the thread
+        // pool on a busy CI runner, the file stayed held past the store's whole retry window (under a second) and
+        // the test failed. The 5 s cap only keeps a broken store from hanging the test in Join.
+        var temp = json + ".tmp";
         var release = new Thread(() =>
         {
-            Thread.Sleep(100);
+            var giveUpAt = Environment.TickCount64 + 5000;
+            while (!File.Exists(temp) && Environment.TickCount64 < giveUpAt)
+            {
+                Thread.Sleep(5);
+            }
+
+            Thread.Sleep(30);
             held.Dispose();
         }) { IsBackground = true };
         release.Start();
