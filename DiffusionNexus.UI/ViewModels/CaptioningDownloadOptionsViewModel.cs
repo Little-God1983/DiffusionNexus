@@ -137,10 +137,7 @@ public partial class CaptioningDownloadOptionsViewModel : ViewModelBase
                 }
                 else
                 {
-                    // Non-tiered model — single fixed quant; the manager's
-                    // GetExpectedModelSize is the model alone, so we add the
-                    // expected mmproj separately via the resolved file size.
-                    required = _manager.GetExpectedModelSize(_modelType);
+                    required = CaptioningModelManager.GetExpectedTotalBytes(_modelType);
                 }
                 return $"Required: {FormatBytes(required)} (model + mmproj)";
             }
@@ -158,7 +155,7 @@ public partial class CaptioningDownloadOptionsViewModel : ViewModelBase
         // does: "only 8.1 GB free — not enough" reads as nonsense next to an 8.0 GB model.
         { HasEnoughSpace: false } d =>
             $"⚠ The selected location has only {FormatBytes(d.FreeBytes)} free — this download needs " +
-            $"{FormatBytes(d.RequiredWithHeadroom)} (the model plus working headroom).",
+            $"{FormatBytes(d.RequiredWithHeadroom)} (model, mmproj and working headroom).",
         _ => string.Empty,
     };
 
@@ -206,7 +203,7 @@ public partial class CaptioningDownloadOptionsViewModel : ViewModelBase
             }
             else
             {
-                required = _manager.GetExpectedModelSize(_modelType);
+                required = CaptioningModelManager.GetExpectedTotalBytes(_modelType);
             }
         }
         catch

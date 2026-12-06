@@ -92,6 +92,13 @@ public sealed class CivitaiResponseCache : ICivitaiApiCache
     /// </summary>
     internal Action<string>? BeforeCacheWrite;
 
+    /// <summary>
+    /// Test seam: invoked in <see cref="GetOrAddAsync{T}"/> right after the caller's own cache
+    /// lookup missed, before it looks for a fetch in flight — lets a test finish another caller's
+    /// whole fetch in that gap (#686). Never set outside tests.
+    /// </summary>
+    internal Action<string>? AfterCacheMiss;
+
     /// <param name="capacity">Maximum entries before the oldest-inserted are evicted.</param>
     /// <param name="clock">Monotonic millisecond clock. Test seam.</param>
     public CivitaiResponseCache(int capacity = 1000, Func<long>? clock = null)
@@ -166,6 +173,8 @@ public sealed class CivitaiResponseCache : ICivitaiApiCache
     {
         if (TryGet(key, out var cached)) return (T?)cached;
 
+        AfterCacheMiss?.Invoke(key);
+
         var generation = Interlocked.Read(ref _generation);
         var keyVersion = CurrentKeyVersion(key);
 
@@ -213,6 +222,13 @@ public sealed class CivitaiResponseCache : ICivitaiApiCache
     {
         try
         {
+            // The caller that started this fetch missed the cache before it looked in _inFlight.
+            // In between, another fetch for this key can have finished: it writes its entry
+            // BEFORE it leaves _inFlight (see the finally below), so looking once more here finds
+            // that answer instead of asking Civitai a second time (#686). TryGet still rejects an
+            // entry that has expired or been invalidated since.
+            if (TryGet(key, out var cached)) return cached;
+
             var value = await factory().ConfigureAwait(false);
 
             // A Clear() while this fetch was in flight (an API key change, an explicit reset) means

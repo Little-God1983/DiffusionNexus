@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using DiffusionNexus.Domain.Services.UnifiedLogging;
 using DiffusionNexus.Installer.SDK.Models.Configuration;
 using DiffusionNexus.Installer.SDK.Models.Entities;
 using DiffusionNexus.Installer.SDK.Services;
@@ -21,6 +22,13 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
 
     private readonly IGitService _gitService;
     private readonly HttpClient _httpClient;
+    private readonly IUnifiedLogger? _unifiedLogger;
+
+    /// <summary>
+    /// Where the SDK downloader's own lines go in the log file (connections used, why a file fell back
+    /// to one). The service's logger; tests set their own to read the lines.
+    /// </summary>
+    internal ILogger DownloadLogger { get; init; } = Logger;
 
     /// <summary>
     /// Known folder names for the embedded Python in ComfyUI portable installs.
@@ -30,13 +38,15 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
     private static readonly string[] PortablePythonFolders =
         ["python_embeded", "python_embedded", "python"];
 
-    public WorkloadInstallService(IGitService gitService, HttpClient httpClient)
+    /// <param name="unifiedLogger">The Unified Console, for the downloader's milestones; optional.</param>
+    public WorkloadInstallService(IGitService gitService, HttpClient httpClient, IUnifiedLogger? unifiedLogger = null)
     {
         ArgumentNullException.ThrowIfNull(gitService);
         ArgumentNullException.ThrowIfNull(httpClient);
 
         _gitService = gitService;
         _httpClient = httpClient;
+        _unifiedLogger = unifiedLogger;
     }
 
     /// <inheritdoc />
@@ -173,6 +183,7 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
         if (selectedModels.Count > 0)
         {
             var downloader = new FileDownloader(_httpClient);
+            var downloadLog = new DownloadLogForwarder(DownloadLogger, _unifiedLogger);
 
             // Build a lookup for the model entities from the configuration
             var modelLookup = (configuration.ModelDownloads ?? [])
@@ -204,7 +215,7 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
                     var (ok, fail) = await DownloadModelAsync(
                         downloader, configuration, model, repositoryPath,
                         extraBasePath, selectedVramGb, progress,
-                        downloadProgress, skipDownloadTokenProvider, cancellationToken);
+                        downloadProgress, downloadLog, skipDownloadTokenProvider, cancellationToken);
 
                     modelsDownloaded += ok;
                     modelsFailed += fail;
@@ -959,7 +970,8 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
     /// <summary>
     /// Downloads a single model using the same logic as the SDK's ModelDownloadStepHandler:
     /// resolves destination via <see cref="ModelDestinationResolver"/>, selects best VRAM
-    /// links via <see cref="VramProfileHelper"/>.
+    /// links via <see cref="VramProfileHelper"/>. Returns one count for the model, however many
+    /// files it has (<see cref="TallyModel"/>).
     /// </summary>
     private static async Task<(int Success, int Fail)> DownloadModelAsync(
         FileDownloader downloader,
@@ -970,6 +982,7 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
         int selectedVramGb,
         IProgress<WorkloadInstallProgress>? progress,
         IProgress<DownloadProgress>? downloadProgress,
+        IProgress<InstallLogEntry> downloadLog,
         Func<CancellationToken>? skipDownloadTokenProvider,
         CancellationToken cancellationToken)
     {
@@ -1006,10 +1019,12 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
             var destination = ModelDestinationResolver.Resolve(
                 configuration, model, repositoryPath, modelBaseFolder);
 
-            var result = await downloader.DownloadSingleFileAsync(
+            // On the pool: the SDK's read and write loops (up to eight since 2.5.0) would otherwise
+            // continue on the caller's thread, which is the window's.
+            var result = await Task.Run(() => downloader.DownloadSingleFileAsync(
                 model.Url, destination, model.Name,
-                verboseLogging: false, logProgress: null, downloadProgress: downloadProgress,
-                cancellationToken, skipToken);
+                verboseLogging: false, logProgress: downloadLog, downloadProgress: downloadProgress,
+                cancellationToken, skipToken), cancellationToken);
 
             if (result.Succeeded)
             {
@@ -1036,6 +1051,7 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
         }
 
         int success = 0, fail = 0;
+        string? firstError = null;
 
         foreach (var link in linksToDownload)
         {
@@ -1049,23 +1065,29 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
                 : ModelDestinationResolver.Resolve(
                     configuration, model, repositoryPath, modelBaseFolder);
 
-            var result = await downloader.DownloadSingleFileAsync(
+            // On the pool, like the single-URL download above.
+            var result = await Task.Run(() => downloader.DownloadSingleFileAsync(
                 link.Url, destination, model.Name,
-                verboseLogging: false, logProgress: null, downloadProgress: downloadProgress,
-                cancellationToken, skipToken);
+                verboseLogging: false, logProgress: downloadLog, downloadProgress: downloadProgress,
+                cancellationToken, skipToken), cancellationToken);
 
             if (result.Succeeded)
             {
                 TryRenameToConfiguredName(link.Url, destination, model.Name);
             }
 
+            // The tally keeps only counts, so the first failure's reason is kept for the model's message.
+            // Each file's reason and warning are already in the log: the SDK reports them to downloadLog.
+            if (result.Outcome == FileDownloadOutcome.Failed && string.IsNullOrWhiteSpace(firstError))
+                firstError = result.ErrorMessage;
+
             var (linkSuccess, linkFail) = TallyDownload(result);
             success += linkSuccess;
             fail += linkFail;
         }
 
-        ReportMultiFileDownloadResult(progress, model.Id, model.Name, success, fail);
-        return (success, fail);
+        ReportMultiFileDownloadResult(progress, model.Id, model.Name, success, fail, firstError);
+        return TallyModel(success, fail);
     }
 
     /// <summary>
@@ -1155,6 +1177,16 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
         };
 
     /// <summary>
+    /// One model's share of the install summary, which counts models: a model of several files is
+    /// failed when any file failed, downloaded when at least one arrived, and neither when every file
+    /// was skipped. Its own progress message still names the number of files.
+    /// </summary>
+    internal static (int Success, int Fail) TallyModel(int filesSucceeded, int filesFailed)
+        => filesFailed > 0 ? (0, 1)
+            : filesSucceeded > 0 ? (1, 0)
+            : (0, 0);
+
+    /// <summary>
     /// Truthful progress message for one file, including any size-verification warning
     /// the SDK attached (a warning does not by itself make the download a failure).
     /// </summary>
@@ -1175,6 +1207,19 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
             : $"{message} ({result.Warning})";
     }
 
+    /// <summary>
+    /// Message for a model assembled from several links. A failure names the first failed file's
+    /// reason, so the user reads why and not only how many.
+    /// </summary>
+    internal static string DescribeMultiFileDownload(string name, int success, int fail, string? firstError)
+        => fail > 0
+            ? string.IsNullOrWhiteSpace(firstError)
+                ? $"Failed to download {fail} file(s) for {name}"
+                : $"Failed to download {fail} file(s) for {name}: {firstError}"
+            : success > 0
+                ? $"Downloaded {name}"
+                : $"Skipped {name}";
+
     private static void ReportDownloadResult(
         IProgress<WorkloadInstallProgress>? progress, Guid id, string name, FileDownloadResult result)
     {
@@ -1194,19 +1239,13 @@ public sealed class WorkloadInstallService : IWorkloadInstallService
     /// wholesale is reported as skipped, not as a successful download.
     /// </summary>
     private static void ReportMultiFileDownloadResult(
-        IProgress<WorkloadInstallProgress>? progress, Guid id, string name, int success, int fail)
+        IProgress<WorkloadInstallProgress>? progress, Guid id, string name, int success, int fail, string? firstError)
     {
-        var message = fail > 0
-            ? $"Failed to download {fail} file(s) for {name}"
-            : success > 0
-                ? $"Downloaded {name}"
-                : $"Skipped {name}";
-
         progress?.Report(new WorkloadInstallProgress
         {
             ItemId = id,
             ItemName = name,
-            Message = message,
+            Message = DescribeMultiFileDownload(name, success, fail, firstError),
             IsSuccess = fail == 0 && success > 0,
             IsFailed = fail > 0
         });

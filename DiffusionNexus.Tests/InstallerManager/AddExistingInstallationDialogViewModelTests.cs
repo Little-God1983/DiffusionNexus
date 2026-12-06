@@ -421,5 +421,115 @@ public class AddExistingInstallationDialogViewModelTests
         vm.SelectedExecutable.Should().Be("run.bat");
     }
 
+    private static readonly string[] InstallerScripts =
+        ["F-This-Noise.bat", "Start-AI-Toolkit.bat", "Update-AI-Toolkit-Legacy.bat", "Update-AI-Toolkit.bat"];
+
+    [Fact]
+    public void WhenAIToolkitHasTheScriptsOfTheInstallerThenTheStartScriptIsSelected()
+    {
+        // Issue #689: F-This-Noise.bat, which ends all Node.js processes, came first by name.
+        var tempDir = CreateFolderWith(InstallerScripts);
+        CreateToolkitIn(Path.Combine(tempDir, "AI-Toolkit"), "run_windows.bat");
+
+        var vm = new AddExistingInstallationDialogViewModel(tempDir);
+
+        vm.SelectedType.Should().Be(InstallerType.AIToolkit);
+        vm.SelectedExecutable.Should().Be("Start-AI-Toolkit.bat");
+        vm.FoundExecutables.Should().Contain(InstallerScripts, "the others can still be picked by hand");
+    }
+
+    [Fact]
+    public void WhenAIToolkitWasClonedByHandThenItsOwnStartScriptIsSelected()
+    {
+        var tempDir = CreateFolderWith("a_helper.bat");
+        CreateToolkitIn(tempDir, "run_windows.bat");
+
+        new AddExistingInstallationDialogViewModel(tempDir).SelectedExecutable.Should().Be("run_windows.bat");
+    }
+
+    [Theory]
+    [InlineData("run_windows.bat")]
+    [InlineData("run.bat")]
+    public void WhenTheFolderAboveAClonedAIToolkitIsPickedThenItsStartScriptIsSelected(string startScript)
+    {
+        var tempDir = CreateFolderWith();
+        CreateToolkitIn(Path.Combine(tempDir, "ai-toolkit"), "a_helper.bat", startScript);
+
+        new AddExistingInstallationDialogViewModel(tempDir).SelectedExecutable
+            .Should().Be(Path.Combine("ai-toolkit", startScript));
+    }
+
+    [Fact]
+    public void WhenAIToolkitHasARunBatOfTheUserThenItIsPreferredToTheOneOfTheRepository()
+    {
+        var tempDir = CreateFolderWith();
+        CreateToolkitIn(tempDir, "run.bat", "run_windows.bat");
+
+        new AddExistingInstallationDialogViewModel(tempDir).SelectedExecutable.Should().Be("run.bat");
+    }
+
+    [Fact]
+    public void WhenAnUnrelatedSubfolderHasARunBatThenTheScriptOfTheToolkitIsSelected()
+    {
+        var tempDir = CreateFolderWith();
+        CreateToolkitIn(tempDir, "run_windows.bat");
+        Directory.CreateDirectory(Path.Combine(tempDir, "a_tool"));
+        File.WriteAllText(Path.Combine(tempDir, "a_tool", "run.bat"), "echo test");
+
+        new AddExistingInstallationDialogViewModel(tempDir).SelectedExecutable.Should().Be("run_windows.bat");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WhenOnlyCleanupAndUpdateScriptsAreFoundThenNoneIsSelected(bool withToolkit)
+    {
+        var tempDir = CreateFolderWith("F-This-Noise.bat", "Update-AI-Toolkit-Legacy.bat", "Update-AI-Toolkit.bat");
+        if (withToolkit)
+            CreateToolkitIn(Path.Combine(tempDir, "AI-Toolkit"));
+
+        var vm = new AddExistingInstallationDialogViewModel(tempDir);
+
+        vm.SelectedExecutable.Should().BeEmpty();
+        vm.ExecutableError.Should().NotBeNullOrEmpty();
+        vm.FoundExecutables.Should().HaveCount(3);
+    }
+
+    [Fact]
+    public void WhenAnotherScriptLiesBesideTheCleanupAndUpdateScriptsThenItIsSelected()
+    {
+        var tempDir = CreateFolderWith("F-This-Noise.bat", "Update-AI-Toolkit.bat", "my-start.bat");
+
+        new AddExistingInstallationDialogViewModel(tempDir).SelectedExecutable.Should().Be("my-start.bat");
+    }
+
+    [Fact]
+    public void WhenAnInstallationWithoutAScriptIsEditedThenTheCleanupScriptIsNotSelected()
+    {
+        var tempDir = CreateFolderWith(InstallerScripts);
+
+        var vm = new AddExistingInstallationDialogViewModel(
+            "AI Toolkit", tempDir, InstallerType.AIToolkit, string.Empty, tempDir);
+
+        vm.SelectedExecutable.Should().Be("Start-AI-Toolkit.bat");
+    }
+
+    private static string CreateFolderWith(params string[] scripts)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        Directory.CreateDirectory(dir);
+        foreach (var script in scripts)
+            File.WriteAllText(Path.Combine(dir, script), "echo test");
+        return dir;
+    }
+
+    private static void CreateToolkitIn(string dir, params string[] scripts)
+    {
+        Directory.CreateDirectory(Path.Combine(dir, "toolkit"));
+        File.WriteAllText(Path.Combine(dir, "run.py"), "# ai-toolkit");
+        foreach (var script in scripts)
+            File.WriteAllText(Path.Combine(dir, script), "echo test");
+    }
+
     #endregion
 }

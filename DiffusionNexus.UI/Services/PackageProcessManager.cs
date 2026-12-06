@@ -4,6 +4,7 @@ using System.Net.Http;
 using System.Runtime.Versioning;
 using System.Text.RegularExpressions;
 using DiffusionNexus.Domain.Enums;
+using DiffusionNexus.Service.Services;
 
 namespace DiffusionNexus.UI.Services;
 
@@ -347,8 +348,9 @@ public sealed class PackageProcessManager : IDisposable
                 return;
             }
 
-            // Locate the Python virtual environment (same as: call venv\Scripts\activate.bat)
-            var venvDir = Path.Combine(aiToolkitRoot, "venv");
+            // Locate the Python virtual environment (same as: call venv\Scripts\activate.bat). The one
+            // that is updated: a toolkit made by its own run_windows.bat has .venv.
+            var venvDir = AIToolkitUpdateService.ResolveVenvDir(aiToolkitRoot) ?? Path.Combine(aiToolkitRoot, "venv");
             // TODO: Linux Implementation - use venv/bin instead of venv\Scripts on Linux
             var venvScriptsDir = Path.Combine(venvDir, "Scripts");
             var hasVenv = Directory.Exists(venvScriptsDir);

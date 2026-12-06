@@ -1,4 +1,5 @@
 using Avalonia;
+using DiffusionNexus.Service.Services.Imaging;
 using SkiaSharp;
 
 namespace DiffusionNexus.UI.DiffusionCanvas;
@@ -174,7 +175,7 @@ public static class CanvasRegionCompositor
                     continue;
                 }
 
-                var bitmap = SKBitmap.Decode(raster.ImagePath);
+                var bitmap = SkiaPixels.Decode(raster.ImagePath);
                 if (bitmap is null || bitmap.IsEmpty)
                 {
                     bitmap?.Dispose();

@@ -1,3 +1,4 @@
+using DiffusionNexus.Domain.Models;
 using System.Collections.ObjectModel;
 using Avalonia.Media.Imaging;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -57,6 +58,10 @@ public static class CaptionSaveModeExtensions
 /// </summary>
 public partial class CaptioningTabViewModel : ViewModelBase, IDialogServiceAware, IDisposable
 {
+    /// <summary>Where the captioning models are installed. Shown at every model of the list.</summary>
+    public const string ModelsHint =
+        "Captioning models are downloaded from " + LegacyEngineCore.WorkloadsPath + " → " + LegacyEngineCore.CaptioningModelsTab + ".";
+
     private readonly ICaptioningService? _captioningService;
     private readonly IReadOnlyList<ICaptioningBackend> _backends;
     private readonly IDatasetEventAggregator _eventAggregator;

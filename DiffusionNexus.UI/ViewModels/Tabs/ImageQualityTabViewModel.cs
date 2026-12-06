@@ -7,6 +7,7 @@ using DiffusionNexus.Domain.Enums;
 using DiffusionNexus.Domain.Models;
 using DiffusionNexus.Domain.Services;
 using DiffusionNexus.Service.Services.DatasetQuality;
+using DiffusionNexus.Service.Services.Imaging;
 using DiffusionNexus.UI.Services;
 using DiffusionNexus.UI.ViewModels.Dialogs;
 using SkiaSharp;
@@ -637,7 +638,7 @@ public class ImageQualityTabViewModel : ObservableObject, IDialogServiceAware
 
             try
             {
-                using var codec = SKCodec.Create(path)
+                using var codec = SkiaPixels.OpenCodec(path)
                     ?? throw new InvalidDataException($"Not a decodable image: {path}");
                 return (codec.Info.Width, codec.Info.Height, info.Length);
             }

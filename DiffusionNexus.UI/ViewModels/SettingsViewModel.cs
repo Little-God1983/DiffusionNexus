@@ -1667,7 +1667,7 @@ public partial class SettingsViewModel : BusyViewModelBase, IModuleActivationAwa
                 return;
 
             EngineStatusText = !_looksInstalled(root)
-                ? "Not installed — install it in the Installation Manager"
+                ? "Not installed — install it in the Installer Manager"
                 : _engine?.BaseUrl is not null
                     ? "Installed · running"
                     : "Installed · not running (starts on first use)";

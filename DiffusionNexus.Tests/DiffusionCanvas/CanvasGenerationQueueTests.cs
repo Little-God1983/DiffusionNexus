@@ -117,6 +117,92 @@ public class CanvasGenerationQueueTests
     }
 
     [Fact]
+    public async Task TheWorkerHasStoppedBeforeTheLastBatchsTaskCompletes()
+    {
+        // #686: the worker used to signal the batch and only then check for more work and clear its
+        // flag. Whoever awaited the batch could run in that gap (in the tests, on another thread):
+        // a Generate pressed there read Batches while the worker did, and found the flag still set,
+        // so it started no worker of its own. Pressed from the completion itself, a new batch must
+        // therefore start at once, from its own Enqueue.
+        var h = new Harness();
+        var task = h.Enqueue(h.Batch(1));
+        List<int>? startedRightAfterEnqueue = null;
+        Task? second = null;
+        var observer = task.ContinueWith(_ =>
+        {
+            second = h.Enqueue(h.Batch(2));
+            startedRightAfterEnqueue = [.. h.Started];
+        }, TaskContinuationOptions.ExecuteSynchronously);
+
+        h.Finish(1);
+        await observer;
+
+        startedRightAfterEnqueue.Should().Equal(1, 2);
+        h.Finish(2);
+        await second!;
+        h.Queue.IsBusy.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ClearingTheQueueFromABatchsCompletion_LeavesTheQueueIdle()
+    {
+        // Batch 1 ends with batch 2 still waiting, so the queue is not idle yet when batch 1's task
+        // completes. If whoever awaits batch 1 clears the queue right then (inline), the worker finds
+        // nothing left and must still put the queue to rest: not busy, and no pace kept.
+        // Read at batch 2's own completion, inline: whoever awaits the dropped batch must already
+        // find the queue at rest, and nothing may change it after that (the worker runs on a
+        // different thread from this test's awaits).
+        var h = new Harness();
+        var first = h.Enqueue(h.Batch(1));
+        var second = h.Enqueue(h.Batch(2));
+        _ = first.ContinueWith(_ => h.Queue.ClearQueuedCommand.Execute(null),
+            TaskContinuationOptions.ExecuteSynchronously);
+        bool? busyAtSecondsCompletion = null;
+        string[]? traceAtSecondsCompletion = null;
+        var observer = second.ContinueWith(_ =>
+        {
+            busyAtSecondsCompletion = h.Queue.IsBusy;
+            traceAtSecondsCompletion = [.. h.Trace];
+        }, TaskContinuationOptions.ExecuteSynchronously);
+
+        h.Finish(1);
+        await observer;
+
+        h.Started.Should().Equal(1);
+        h.Dropped.Should().Equal(2);
+        busyAtSecondsCompletion.Should().BeFalse("nothing is left to run");
+        traceAtSecondsCompletion.Should().ContainSingle(line => line == "The generation queue is empty.");
+    }
+
+    [Fact]
+    public async Task ClearingSeveralWaitingBatches_EveryDroppedTaskFindsTheQueueAtRest()
+    {
+        // Batches 2 and 3 wait behind batch 1. Clearing them takes both out before either task
+        // completes, so whoever awaits batch 2 does not see batch 3 still listed and the queue busy.
+        var h = new Harness();
+        var first = h.Enqueue(h.Batch(1));
+        var second = h.Enqueue(h.Batch(2));
+        _ = h.Enqueue(h.Batch(3));
+        _ = first.ContinueWith(_ => h.Queue.ClearQueuedCommand.Execute(null),
+            TaskContinuationOptions.ExecuteSynchronously);
+        bool? busyAtSecondsCompletion = null;
+        int? countAtSecondsCompletion = null;
+        var observer = second.ContinueWith(_ =>
+        {
+            busyAtSecondsCompletion = h.Queue.IsBusy;
+            countAtSecondsCompletion = h.Queue.Batches.Count;
+        }, TaskContinuationOptions.ExecuteSynchronously);
+
+        h.Finish(1);
+        await observer;
+
+        h.Started.Should().Equal(1);
+        h.Dropped.Should().Equal(2, 3);
+        countAtSecondsCompletion.Should().Be(0, "batch 3 was cleared together with batch 2");
+        busyAtSecondsCompletion.Should().BeFalse("nothing is left to run");
+    }
+
+    [Fact]
     public async Task CancelRunning_StopsThatBatchAndTheNextOneStarts()
     {
         var h = new Harness();

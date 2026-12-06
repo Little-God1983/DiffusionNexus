@@ -432,3 +432,6 @@ DiffusionNexus.Inference.Sandbox/\
 
 # Brainstorming mockups (superpowers visual companion)
 .superpowers/
+
+# C# Dev Kit cache, rewritten whenever VS Code opens the workspace
+*.lscache

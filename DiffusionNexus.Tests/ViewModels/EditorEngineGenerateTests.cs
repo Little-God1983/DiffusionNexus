@@ -96,7 +96,7 @@ public class EditorEngineGenerateTests
     public async Task Outpaint_EngineNotInstalled_ShowsTheReason_AndIsNotLeftBusy()
     {
         var vm = new OutpaintingViewModel(() => true, _ => { },
-            Unavailable("Diffusion Nexus Engine is not installed. Install it in the Installation Manager.").Object);
+            Unavailable("Diffusion Nexus Engine is not installed. Install it in the Installer Manager.").Object);
 
         await vm.ProcessOutpaintAsync(TempImage(), useVision: false, 64, 0, 64, 0);
 
@@ -219,7 +219,7 @@ public class EditorEngineGenerateTests
 
     private const string EngineNoGguf =
         "No Qwen Image 2512 GGUF model found on the Diffusion Nexus Engine. " +
-        "Install Inpaint & Outpaint in Installation Manager → Diffusion Nexus Engine → Features.";
+        "Install Inpaint & Outpaint in Installer Manager → Diffusion Nexus Engine → Features.";
 
     private const string CustomNoGguf =
         "No Qwen Image 2512 GGUF model found in ComfyUI. " +

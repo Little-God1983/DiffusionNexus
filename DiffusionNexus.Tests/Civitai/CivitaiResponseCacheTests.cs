@@ -125,6 +125,36 @@ public class CivitaiResponseCacheTests
     }
 
     [Fact]
+    public async Task GetOrAddAsync_AnotherFetchFinishesBetweenTheMissAndTheInFlightLookup_DoesNotFetchAgain()
+    {
+        // Issue #686: caller A misses the cache and is paused; caller B's whole fetch runs, writes
+        // the entry and leaves _inFlight; A then finds no fetch in flight. A must take B's answer
+        // from the cache instead of starting a second request. AfterCacheMiss runs B in exactly
+        // that gap, so the test does not depend on thread timing.
+        var cache = Create();
+        var calls = 0;
+        Task<string?> Factory() { calls++; return Task.FromResult<string?>("value"); }
+
+        Task<string?>? callerB = null;
+        var callerBStarted = false;
+        cache.AfterCacheMiss = _ =>
+        {
+            // Caller B misses the cache too and lands here again: let it through.
+            if (callerBStarted) return;
+            callerBStarted = true;
+            callerB = cache.GetOrAddAsync(CivitaiResponseCache.ModelKey(7), Ttl, Factory);
+        };
+
+        var callerA = await cache.GetOrAddAsync(CivitaiResponseCache.ModelKey(7), Ttl, Factory);
+
+        callerB.Should().NotBeNull();
+        callerB!.IsCompleted.Should().BeTrue("caller B's fetch must have finished inside the gap");
+        (await callerB).Should().Be("value");
+        callerA.Should().Be("value");
+        calls.Should().Be(1, "caller A must find caller B's answer instead of fetching again");
+    }
+
+    [Fact]
     public async Task InvalidateModel_ForcesTheNextCallToRefetch()
     {
         var cache = Create();
