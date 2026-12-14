@@ -911,9 +911,9 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
 
         var lines = Lines(refused.Output);
         lines.Should().Contain($"2. Copy {Path.Combine(moved, "DiffusionNexus-data")} into it.");
-        // Newest first, and the shared one is in the list too, so that an old leftover is not taken over it.
+        // Newest first, and the shared ones are in the list too, so that an old leftover is not taken over them.
         var files = lines.Where(line => line.EndsWith("mappings.xml")).Select(line => line[(line.IndexOf("  ", StringComparison.Ordinal) + 2)..]).ToArray();
-        files.Should().Equal(Path.Combine(moved, "DiffusionNexus-0.11.0.101", "mappings.xml"), Path.Combine(moved, "DiffusionNexus-data", "mappings.xml"));
+        files.Select(File.ReadAllText).Should().Equal("<newest />", "<older />");
         Directory.Move(Path.Combine(moved, "DiffusionNexus-data"), Path.Combine(empty, "DiffusionNexus-data"));
         File.Copy(files[0], Path.Combine(empty, "DiffusionNexus-data", "mappings.xml"), overwrite: true);
 
@@ -922,6 +922,91 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
         result.ExitCode.Should().Be(0, result.Output);
         File.ReadAllText(Path.Combine(empty, "DiffusionNexus", "mappings.xml")).Should().Be("<newest />");
         File.Exists(Path.Combine(empty, "DiffusionNexus", "outputs", "canvas-0001.png")).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("101", false, "pwsh")]
+    [InlineData("101", true, "powershell")]
+    [InlineData("102", false, "powershell")]
+    [InlineData("102", true, "pwsh")]
+    public void AMovedRootWithABuildAtTheOldPlaceSince_LosesNothingWhicheverWayIsTaken(string commitCount, bool inANewPlace, string shell)
+    {
+        // The setting was not changed after the move, so a build started anew at the old place. With the same commit
+        // the links of the moved folder lead somewhere again, and the nearly empty old place was taken for the original.
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        var movedOutputs = Directory.CreateDirectory(Path.Combine(repo.DataDir, "outputs", "2026")).Parent!.FullName;
+        File.WriteAllText(Path.Combine(movedOutputs, "2026", "canvas-0002.png"), "an image");
+        File.WriteAllText(Path.Combine(movedOutputs, ".favorites.json"), "[ \"canvas-0001.png\" ]");
+        var moved = Path.Combine(repo.Outside, "moved");
+        Directory.Move(repo.Root, moved);
+        movedOutputs = Path.Combine(moved, "DiffusionNexus-data", "outputs");
+        repo.Build(before: $"$env:FAKE_COMMIT_COUNT = '{commitCount}'").ExitCode.Should().Be(0);
+        var oldOutputs = Path.Combine(repo.DataDir, "outputs");
+        File.WriteAllText(Path.Combine(oldOutputs, "anew.png"), "an image");
+        File.WriteAllText(Path.Combine(oldOutputs, ".favorites.json"), "[]");
+
+        var refused = repo.Build(before: $"{repo.SavedRoot(moved)}; $env:FAKE_COMMIT_COUNT = '103'", shell: shell);
+
+        refused.ExitCode.Should().Be(1);
+        refused.Output.Should().Contain($"{repo.Root} is still there").And.NotContain("original");
+        var lines = Lines(refused.Output);
+        lines.Should().Contain($"2 file(s) of {movedOutputs} are not in {oldOutputs}.");
+        lines.Should().Contain($"1 file(s) of {movedOutputs} are in {oldOutputs} under the same name with another content. Do not copy those over.");
+        Array.FindIndex(lines, line => line.Contains("file(s) of")).Should().BeLessThan(Array.FindIndex(lines, line => line.Contains("is still there")));
+
+        // Followed as it says: the folder to go on with, the data folder it names, and the files that are not in it.
+        string root = repo.Root, outputs = oldOutputs;
+        if (inANewPlace)
+        {
+            var copied = lines.Single(line => line.StartsWith("2. Copy "))["2. Copy ".Length..^" into it.".Length];
+            root = Path.Combine(repo.Outside, "empty");
+            Directory.CreateDirectory(root);
+            Cmd.Run($"/c robocopy \"{copied}\" \"{Path.Combine(root, "DiffusionNexus-data")}\" /E /NJH /NJS").ExitCode.Should().BeLessThan(8);
+            outputs = Path.Combine(root, "DiffusionNexus-data", "outputs");
+        }
+
+        foreach (var line in lines.Where(line => line.Contains("file(s) of") && line.Contains("are not in")))
+        {
+            var from = line[(line.IndexOf(" of ", StringComparison.Ordinal) + 4)..line.IndexOf(" are not in ", StringComparison.Ordinal)];
+            Cmd.Run($"/c robocopy \"{from}\" \"{outputs}\" /E /XC /XN /XO /NJH /NJS").ExitCode.Should().BeLessThan(8);
+        }
+
+        var newest = lines.First(line => line.EndsWith("mappings.xml"));
+        File.Copy(
+            newest[(newest.IndexOf("  ", StringComparison.Ordinal) + 2)..],
+            Path.Combine(root, inANewPlace ? "DiffusionNexus-data" : "DiffusionNexus", "mappings.xml"),
+            overwrite: true);
+        var result = repo.Build(before: $"{repo.SavedRoot(root)}; $env:FAKE_COMMIT_COUNT = '103'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        var link = Path.Combine(root, "DiffusionNexus");
+        foreach (var image in new[] { "canvas-0001.png", @"2026\canvas-0002.png", "anew.png" })
+        {
+            File.Exists(Path.Combine(link, "outputs", image)).Should().BeTrue(image);
+        }
+
+        File.ReadAllText(Path.Combine(link, "mappings.xml")).Should().Be("<newest />");
+    }
+
+    [Fact]
+    public void AVersionFolderFromAnotherRoot_HasOnlyToBeTakenOutAgain()
+    {
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        var other = Path.Combine(repo.Outside, "other");
+        repo.Build(before: $"{repo.SavedRoot(other)}; $env:FAKE_COMMIT_COUNT = '99'").ExitCode.Should().Be(0);
+        var stranger = repo.VersionFolder("0.11.0.99");
+        Directory.Move(Path.Combine(other, "DiffusionNexus-0.11.0.99"), stranger);
+
+        var refused = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '102'");
+
+        refused.ExitCode.Should().Be(1);
+        refused.Output.Should().Contain($"The version folder {stranger} was moved or copied here by hand").And.Contain($"Move that folder back to {other}");
+        refused.Output.Should().NotContain("Set the stable folder");
+
+        Directory.Move(stranger, Path.Combine(other, "DiffusionNexus-0.11.0.99"));
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '102'").ExitCode.Should().Be(0);
     }
 
     [Fact]
@@ -936,7 +1021,7 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
         var result = repo.Build(before: repo.SavedRoot(moved));
 
         result.Output.Should().Contain("Delete mappings.xml from that copy if you deleted your custom mappings");
-        result.Output.Should().NotContain("Copy the newest of these");
+        result.Output.Should().NotContain("Copy the newest mappings");
     }
 
     [Theory]
@@ -959,7 +1044,8 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
         var result = repo.Build(before: $"{repo.SavedRoot(copy)}; $env:FAKE_COMMIT_COUNT = '101'");
 
         result.ExitCode.Should().Be(1);
-        result.Output.Should().Contain("was moved or copied by hand").And.Contain("The original is still there");
+        result.Output.Should().Contain("was moved or copied by hand").And.Contain($"{repo.Root} is still there");
+        result.Output.Should().NotContain("Not all of your images", "what the copy has, the folder it came from has too");
         result.Output.Should().Contain($"2. Copy {repo.DataDir} into it.");
         result.Output.Should().Contain($"'{repo.Root}', 'User')");
         State(copy).Should().Equal(before);
@@ -1184,7 +1270,11 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
         var own = Path.Combine(repo.VersionFolder("0.11.0.101"), "mappings.xml");
         File.Delete(own);
         File.WriteAllText(own, "<newest />");
-        File.SetLastWriteTimeUtc(Path.Combine(repo.DataDir, "mappings.xml"), DateTime.UtcNow.AddDays(-1));
+        foreach (var older in new[] { repo.DataDir, repo.VersionFolder("0.11.0.100") })
+        {
+            File.SetLastWriteTimeUtc(Path.Combine(older, "mappings.xml"), DateTime.UtcNow.AddDays(-1));
+        }
+
         File.WriteAllText(Path.Combine(repo.DataDir, "outputs", "canvas-0001.png"), "an image");
     }
 
@@ -2385,8 +2475,8 @@ public abstract class BuildScriptTestBase
         /// <summary>
         /// Runs the real build.ps1 against this repo. <paramref name="before"/> sets the fakes' switches.
         /// </summary>
-        public PwshResult Build(string arguments = "", string before = "") =>
-            Pwsh.Run($"{before}\n{Pwsh.OrFail($"& '{Path.Combine(Repo, "Scripts", "build.ps1")}' {arguments}")}");
+        public PwshResult Build(string arguments = "", string before = "", string shell = "pwsh") =>
+            Pwsh.Run($"{before}\n{Pwsh.OrFail($"& '{Path.Combine(Repo, "Scripts", "build.ps1")}' {arguments}")}", shell);
 
         public void Dispose() => _temp.Dispose();
 

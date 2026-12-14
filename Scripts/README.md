@@ -68,10 +68,12 @@ Delete the old folder only when you have what you want from its `DiffusionNexus-
 
 **Do not move or copy the stable folder itself.** The links in it keep the path they were made with, so the
 app would save images and mappings in the old place while a build starts new ones in the new one. The script
-refuses such a folder before it builds or changes anything, and says how to go on: move it back (or, if it
-is a copy, set the stable folder back to the original), or set an empty folder and copy
-`DiffusionNexus-data` into it. It also names every version with a `mappings.xml` that is not the shared one,
-with its date, so you can take the newest along.
+refuses such a folder before it builds or changes anything, and says how to go on: move it back (or, if the
+old folder is still there, set the stable folder back to that one), or set an empty folder and copy
+`DiffusionNexus-data` into it. If not all images are in both folders, it says how many are missing and
+where they are; copy those too before you delete either folder. It lists the `mappings.xml` files that are
+not the same with their dates, so you can take the newest along. If only one version folder was moved here
+from another stable folder, it is enough to move that one out again.
 
 A copy made with the Explorer turns the links into folders. The script names those too: the `DiffusionNexus`
 folder where the link belongs, and an `outputs` that is a folder in the current version, stop the build. In

@@ -594,55 +594,128 @@ function Format-MappingsList {
     $File | Sort-Object LastWriteTime -Descending | ForEach-Object { "  $($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))  $($_.FullName)" }
 }
 
+# Every different mappings.xml of these stable roots, in a version folder or shared, newest first. Of those
+# with the same content only the newest. Two hard links of one file can have two dates: the folder entry of the
+# one that was not written through is brought up to date later.
+function Get-DistinctMappings {
+    param([string[]]$InstallRoot)
+    $files = foreach ($root in $InstallRoot) {
+        foreach ($folder in @(Get-VersionFolder $root) + (Get-DataDir $root)) {
+            $path = [System.IO.Path]::Combine($folder, $MappingsName)
+            if (Test-Path -LiteralPath $path -PathType Leaf) { Get-Item -LiteralPath $path }
+        }
+    }
+    $kept = @()
+    foreach ($file in @($files | Sort-Object LastWriteTime -Descending)) {
+        if (@($kept | Where-Object { Test-SameContent $_.FullName $file.FullName }).Count -eq 0) { $kept += $file }
+    }
+    return $kept
+}
+
+# What going on with $To would leave behind in $From: one line for the files $To does not have, and one for
+# those it has with another content, a .favorites.json say. Both are outputs folders.
+function Get-UnsharedOutputs {
+    param([string]$From, [string]$To)
+    if (-not (Test-Path -LiteralPath $From -PathType Container)) { return }
+    $missing = 0
+    $other   = 0
+    # Not Get-ChildItem: it writes an 8.3 name in $From out long, and the rest of the path is cut off by length.
+    foreach ($path in [System.IO.Directory]::GetFiles($From, '*', 'AllDirectories')) {
+        $file  = New-Object System.IO.FileInfo $path
+        $there = New-Object System.IO.FileInfo ([System.IO.Path]::Combine($To, $path.Substring($From.Length).TrimStart('\')))
+        if (-not $there.Exists) { $missing++ }
+        elseif ($file.Length -ne $there.Length -or
+            ($file.LastWriteTimeUtc -ne $there.LastWriteTimeUtc -and -not (Test-SameContent $file.FullName $there.FullName))) { $other++ }
+    }
+    if ($missing -gt 0) { "  $missing file(s) of $From are not in $To." }
+    if ($other -gt 0)   { "  $other file(s) of $From are in $To under the same name with another content. Do not copy those over." }
+}
+
 # A stable folder that was moved or copied by hand is refused before anything is built or put right. Its
 # links keep the path they were made with: the current link, and the outputs link of every version. The app
 # would go on saving images and mappings in the old place, or nowhere, while a build starts new ones here,
 # and no later build could tell which are the user's. A link to something in this root is fine, also to
 # something that is gone.
+# Which of the two places has the user's files cannot be told from the links: a build at the old place after
+# the move makes them lead somewhere again. So both are looked through, and what either way would leave
+# behind is said before the ways.
 function Assert-RootInPlace {
     param([string]$InstallRoot)
     $linkPath = Get-CurrentLinkPath $InstallRoot
-    foreach ($link in @($linkPath) + @(Get-VersionFolder $InstallRoot | ForEach-Object { Join-Path $_ $OutputsName })) {
-        $leadsTo = Get-DirectoryLinkTarget $link
-        if (-not $leadsTo -or (Test-PathUnder $leadsTo $InstallRoot)) { continue }
+    $outside  = @(@($linkPath) + @(Get-VersionFolder $InstallRoot | ForEach-Object { Join-Path $_ $OutputsName }) | Where-Object {
+            $target = Get-DirectoryLinkTarget $_
+            $target -and -not (Test-PathUnder $target $InstallRoot)
+        })
+    if ($outside.Count -eq 0) { return }
 
-        # <old root>\<version>, or <old root>\DiffusionNexus-data\outputs.
-        $oldRoot = [System.IO.Path]::GetDirectoryName($leadsTo.TrimEnd('\'))
-        if ($link -ne $linkPath) { $oldRoot = [System.IO.Path]::GetDirectoryName($oldRoot) }
-        if (-not $oldRoot) { $oldRoot = $leadsTo }
-        # A live target is a copy with the original still there, and that is the one the app worked in.
-        $copied  = Test-Path -LiteralPath $leadsTo
-        $source  = if ($copied) { $oldRoot } else { $InstallRoot }
-        $dataDir = Get-DataDir $source
-        $others  = @(Get-OtherMappings (@($source, $InstallRoot) | Select-Object -Unique) $dataDir)
-        $shared  = Get-Item -LiteralPath (Join-Path $dataDir $MappingsName) -ErrorAction SilentlyContinue
+    # <old root>\<version>, or <old root>\DiffusionNexus-data\outputs.
+    $link    = $outside[0]
+    $leadsTo = Get-DirectoryLinkTarget $link
+    $oldRoot = [System.IO.Path]::GetDirectoryName($leadsTo.TrimEnd('\'))
+    if ($link -ne $linkPath) { $oldRoot = [System.IO.Path]::GetDirectoryName($oldRoot) }
+    if (-not $oldRoot) { $oldRoot = $leadsTo }
 
-        $hints = @("Nothing was built and nothing was changed. A build here would split your images and mappings between two places.")
-        $hints += if ($copied) { "The original is still there. To go on with it, set the stable folder back to it:" }
-                  else         { "To go on as before, move this folder back to $oldRoot and set the stable folder to it:" }
-        $hints += @(
-            "  in CodeSwitchX under Settings > Yard, or with",
-            "  [Environment]::SetEnvironmentVariable('$InstallRootVariable', '$($oldRoot.Replace("'", "''"))', 'User')",
-            "Or start in a new place and take your images and mappings along:",
-            "  1. Set the stable folder to an empty folder, in the same way.",
-            "  2. Copy $dataDir into it."
+    # One version from another root, and the Start Menu opens one that belongs here.
+    $current = Get-DirectoryLinkTarget $linkPath
+    $folder  = Split-Path -Parent $link
+    if ($outside.Count -eq 1 -and $link -ne $linkPath -and $current -and -not (Test-SamePath $current $folder)) {
+        Fail "The version folder $folder was moved or copied here by hand: $link leads to $leadsTo." @(
+            "Nothing was built and nothing was changed. The other versions here are in order.",
+            "Move that folder back to $oldRoot, or to any place outside $InstallRoot, then run the build again."
         )
-        $step = 3
-        if ($others.Count -gt 0) {
-            $hints += "  $step. Copy the newest of these to $AppName-data\$MappingsName in the new folder:"
-            $hints += @(Format-MappingsList (@($others) + @($shared | Where-Object { $_ })) | ForEach-Object { "     $_" })
+    }
+
+    $here     = [System.IO.Path]::Combine((Get-DataDir $InstallRoot), $OutputsName)
+    $there    = [System.IO.Path]::Combine((Get-DataDir $oldRoot), $OutputsName)
+    $alive    = Test-Path -LiteralPath $leadsTo
+    $oldThere = $alive -or (Test-Path -LiteralPath (Get-DataDir $oldRoot)) -or @(Get-VersionFolder $oldRoot).Count -gt 0
+    $source   = if ($alive) { $oldRoot } else { $InstallRoot }
+    $dataDir  = Get-DataDir $source
+    $shared   = Test-Path -LiteralPath ([System.IO.Path]::Combine($dataDir, $MappingsName)) -PathType Leaf
+    $mappings = @(Get-DistinctMappings $InstallRoot, $oldRoot)
+    $choose   = $mappings.Count -gt 1 -or ($mappings.Count -eq 1 -and -not $shared)
+
+    $hints  = @("Nothing was built and nothing was changed. A build here would split your images and mappings between two places.")
+    $unseen = @()
+    if ($oldThere) { $unseen += @(Get-UnsharedOutputs $here $there) }
+    if (-not $alive) { $unseen += @(Get-UnsharedOutputs $there $here) }
+    if ($unseen.Count -gt 0) {
+        $hints += "Not all of your images are in both folders:"
+        $hints += $unseen
+        $hints += "Whichever way you take, copy the missing ones to $AppName-data\$OutputsName of the folder you go on with, and keep both folders until you have."
+    }
+    if ($choose) {
+        $hints += "These custom mappings of LoRA sort are not the same. The newest are the ones saved last:"
+        $hints += @(Format-MappingsList $mappings)
+    }
+
+    if ($oldThere) { $hints += "$oldRoot is still there. To go on with it, set the stable folder back to it:" }
+    else           { $hints += "To go on as before, move this folder back to $oldRoot and set the stable folder to it:" }
+    $hints += @(
+        "  in CodeSwitchX under Settings > Yard, or with",
+        "  [Environment]::SetEnvironmentVariable('$InstallRootVariable', '$($oldRoot.Replace("'", "''"))', 'User')"
+    )
+    if ($oldThere -and $choose) { $hints += "  If it does not have the newest mappings, copy them to $([System.IO.Path]::Combine((Get-CurrentLinkPath $oldRoot), $MappingsName))." }
+
+    $hints += @(
+        "Or start in a new place and take your images and mappings along:",
+        "  1. Set the stable folder to an empty folder, in the same way.",
+        "  2. Copy $dataDir into it."
+    )
+    $step = 3
+    if ($choose) {
+        $hints += "  $step. Copy the newest mappings to $AppName-data\$MappingsName in the new folder."
+        $step++
+    }
+    elseif ($shared) {
+        $lastUsed = Join-Path $source ([System.IO.Path]::GetFileName("$(Get-DirectoryLinkTarget (Get-CurrentLinkPath $source))".TrimEnd('\')))
+        if ((Test-OurInstall $lastUsed) -and -not (Test-Path -LiteralPath (Join-Path $lastUsed $MappingsName))) {
+            $hints += "  $step. Delete $MappingsName from that copy if you deleted your custom mappings: $lastUsed has none."
             $step++
         }
-        elseif ($shared) {
-            $lastUsed = Join-Path $source ([System.IO.Path]::GetFileName("$(Get-DirectoryLinkTarget (Get-CurrentLinkPath $source))".TrimEnd('\')))
-            if ((Test-OurInstall $lastUsed) -and -not (Test-Path -LiteralPath (Join-Path $lastUsed $MappingsName))) {
-                $hints += "  $step. Delete $MappingsName from that copy if you deleted your custom mappings: $lastUsed has none."
-                $step++
-            }
-        }
-        $hints += "  $step. Run the build again."
-        Fail "The stable folder $InstallRoot was moved or copied by hand: $link leads to $leadsTo." $hints
     }
+    $hints += "  $step. Run the build again."
+    Fail "The stable folder $InstallRoot was moved or copied by hand: $link leads to $leadsTo." $hints
 }
 
 # A copy of the stable folder can turn an outputs link into a folder: the images saved through it stay in
