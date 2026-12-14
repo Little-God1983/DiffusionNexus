@@ -966,6 +966,24 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
     }
 
     [Fact]
+    public void ACurrentLinkThatAloneLeadsToAnotherRoot_IsRefused()
+    {
+        // The versions here are in order, but the Start Menu opens one of another root: its mappings are the ones the
+        // user has, and a build would take them along and leave its images.
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        var other = Directory.CreateDirectory(Path.Combine(repo.Outside, "other", "DiffusionNexus-0.11.0.101")).FullName;
+        Directory.Delete(repo.CurrentLink);
+        Pwsh.Run($"New-Item -ItemType Junction -Path '{repo.CurrentLink}' -Target '{other}' | Out-Null").ExitCode.Should().Be(0);
+
+        var result = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '102'");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain($"{repo.CurrentLink} leads to {other}");
+        repo.CurrentLinkTarget.Should().Be(other);
+    }
+
+    [Fact]
     public void ACopyWhoseLinksBecameFolders_IsRefusedUntilItsImagesAreLookedAt()
     {
         // The Explorer and robocopy /E do this. "Already published" left the images in the version folder, for the
@@ -1015,6 +1033,24 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
         result.ExitCode.Should().Be(1);
         result.Output.Should().Contain($"{outputs} is a folder").And.Contain("It holds 1 file(s)");
         repo.Calls.Should().NotContain(call => call.StartsWith("dotnet build"));
+    }
+
+    [Fact]
+    public void AnOutputsFolderInAnOlderVersion_IsNamedAtTheEnd()
+    {
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'").ExitCode.Should().Be(0);
+        var outputs = Path.Combine(repo.VersionFolder("0.11.0.100"), "outputs");
+        Directory.Delete(outputs);
+        var image = Path.Combine(Directory.CreateDirectory(outputs).FullName, "canvas-0001.png");
+        File.WriteAllText(image, "an image");
+
+        var result = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '102'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        result.Output.Should().Contain($"{outputs} is a folder with files in it");
+        File.Exists(image).Should().BeTrue();
     }
 
     [Fact]
