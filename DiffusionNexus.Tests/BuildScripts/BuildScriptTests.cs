@@ -1035,6 +1035,7 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
         ARootInUse(repo);
         var copy = Path.Combine(repo.Outside, "copy");
         Cmd.Run($"/c robocopy \"{repo.Root}\" \"{copy}\" /E /SJ /NJH /NJS").ExitCode.Should().BeLessThan(8);
+        File.WriteAllText(Path.Combine(repo.DataDir, "outputs", "later.png"), "an image");
         if (!withItsCurrentLink)
         {
             Directory.Delete(Path.Combine(copy, "DiffusionNexus"));
@@ -1045,7 +1046,7 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
 
         result.ExitCode.Should().Be(1);
         result.Output.Should().Contain("was moved or copied by hand").And.Contain($"{repo.Root} is still there");
-        result.Output.Should().NotContain("Not all of your images", "what the copy has, the folder it came from has too");
+        result.Output.Should().NotContain("Not all of your images", "both ways go on with the folder that has them all");
         result.Output.Should().Contain($"2. Copy {repo.DataDir} into it.");
         result.Output.Should().Contain($"'{repo.Root}', 'User')");
         State(copy).Should().Equal(before);
