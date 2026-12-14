@@ -1109,6 +1109,7 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
 
         result.ExitCode.Should().Be(1);
         result.Output.Should().Contain(message).And.Contain("Settings > Yard");
+        result.Output.Should().Contain($"'{Environment.GetEnvironmentVariable("SystemDrive")}\\StableVersion'", "an example on a drive that is there");
         repo.Calls.Should().NotContain(call => call.StartsWith("dotnet "));
     }
 
