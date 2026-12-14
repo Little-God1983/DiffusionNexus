@@ -1,11 +1,14 @@
 # Scripts
 
-`build.ps1` (or double-click `build.cmd`) makes the next stable version of DiffusionNexus in
+`build.cmd` (double-click it, or run it from a terminal) makes the next stable version of DiffusionNexus in
 `E:\StableVersion`, the same way CodeSwitchX, ContentAutomatorX and RawCutX do. A zip to hand to
 another machine is `publish.ps1` in the repo root, not this. Full help:
 `Get-Help .\Scripts\build.ps1 -Full`.
 
-## build.ps1 / build.cmd
+## build.cmd / build.ps1
+
+`build.cmd` runs `build.ps1` and hands it every parameter. Use the `.cmd`: a fresh Windows refuses to run a
+`.ps1` that is typed into PowerShell.
 
 The stable build:
 
@@ -33,7 +36,7 @@ A PC without a drive `E:` names another folder in the user environment variable
 Wherever this page says `E:\StableVersion`, it then means that folder. The script reads the saved
 value, so a terminal that was open before the change uses the new folder too. Before anything is
 built, it stops when the value is no full path, when the drive is not there, when the folder is
-inside the repo, when it holds a real folder named `DiffusionNexus` (a clone of this repo, say), and
+inside the repo, when it is an installed version or lies in one, when it holds a real folder named `DiffusionNexus` (a clone of this repo, say), and
 when no folder link can be made in it (a network share, an exFAT drive).
 
 ### When the stable folder changes
@@ -41,13 +44,17 @@ when no folder link can be made in it (a network share, an exFAT drive).
 Nothing is moved, copied or deleted. The versions you built before stay in the old folder, and **so
 does their data**, in `<old folder>\DiffusionNexus-data`. The database and the settings are the same
 everywhere, but the first version in the new folder starts with no Canvas images of its own and
-without LoRA sort's custom mappings. The script says at its end where the old ones are. It knows
-`E:\StableVersion` and the folder the Start Menu entry opened until then.
+without LoRA sort's custom mappings. The script says at its end where the old ones are:
+
+- For the folder the Start Menu entry opened until then, with the build that moves the entry. It says it
+  also when the new folder has images or other mappings of its own, as it does when you change back.
+- For `E:\StableVersion`, with every build, for as long as the new folder has none of its own.
+
+What to do with them:
 
 - **The mappings:** close DiffusionNexus and copy `mappings.xml` from `<old folder>\DiffusionNexus` to
   `<new folder>\DiffusionNexus`, next to the app and not into the data folder. The next build shares
-  it from there. Once both folders have such a file, the script no longer mentions it, and each
-  folder's versions keep their own.
+  it from there. If both folders have such a file, each folder's versions keep their own.
 - **The images:** you can leave them where they are. The Generation Gallery still shows them from
   `<old folder>\DiffusionNexus\outputs`, as long as that link and the version folder it opens are
   there. To move them, move everything in `<old folder>\DiffusionNexus-data\outputs` to
@@ -67,8 +74,16 @@ repo is exactly as it was afterwards. `develop` takes commits only through PRs, 
 stamps the revision on `main` the same way, from the run number.
 
 Each new commit on `develop` gets a new number, so it gets a new folder. Building the same commit
-twice is refused: that folder is the version the Start Menu opens. Merge something new first. A
-version whose folder or exe you deleted is built again.
+twice is refused. Merge something new first. What is missing from such a version is put back, and
+nothing is built:
+
+- The `DiffusionNexus` link, when it is gone or leads to a folder that is gone. A link to another version
+  that is there stays: you went back to that one.
+- The Start Menu entry, when it is gone or opens anything but that link. So changing the stable folder and
+  changing it back works without a new commit. `-NoShortcut` leaves the entry alone.
+- The version's `outputs` link, when it leads nowhere, as it does after you moved the whole stable folder.
+
+A version whose folder or exe you deleted is built again.
 
 ### What it refuses
 
@@ -80,8 +95,11 @@ version whose folder or exe you deleted is built again.
 - **A shallow clone.** Its commit count is not the real one. `git fetch --unshallow`.
 - **A folder that is not ours.** Every folder the script publishes into gets a
   `diffusionnexus-install.json` marker. Nothing is ever deleted from a folder without one.
-- **A half-built version that holds your files.** Somebody started it by hand and saved images or
-  mappings in it. Those are never cleaned away; the script names them and stops.
+- **A version to be built again that holds files of yours**: a half-built one somebody started by hand, or one
+  whose exe is gone. Its folder has to be cleaned first, so the script looks for what the app is known to
+  keep beside its exe, names it and stops: images in a real `outputs` folder, a `mappings.xml` that is not
+  the shared one (the current version's becomes the shared one instead), and a portable database
+  (`Diffusion_Nexus-core.db*`). Anything else in that folder is deleted.
 - **An empty `-InstallDir`.** It is no stable build.
 
 ### A running DiffusionNexus
@@ -130,13 +148,13 @@ to force the wait.
 | Parameter | What it does |
 |---|---|
 | `-InstallDir <path>` | A one-off build into a folder of your own, from any branch. Stamped `<props version>-oneoff.g<commit>`. Must be outside the repo and the stable root. No shortcut is written and the current link does not move. It keeps its Canvas outputs in its own folder (`-Clean` deletes them with the rest) and gets a copy of the stable `mappings.xml`, so unmerged code never touches the stable versions' data. |
-| `-Clean` | With `-InstallDir`: wipe that folder first (only if it carries the marker). |
+| `-Clean` | With `-InstallDir`: wipe that folder first (only if it carries the marker). Everything in it goes, also a portable database. |
 | `-SkipTests` | Skip the test run (for when you just ran it). |
 | `-NoShortcut` | Leave the Start Menu shortcut as it is. |
 
 ```powershell
-.\Scripts\build.ps1                                                  # the next stable version
-.\Scripts\build.ps1 -InstallDir C:\Builds\DiffusionNexus-test -SkipTests   # try this branch
+.\Scripts\build.cmd                                                  # the next stable version
+.\Scripts\build.cmd -InstallDir C:\Builds\DiffusionNexus-test -SkipTests   # try this branch
 ```
 
 ### What it does not do
