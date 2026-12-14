@@ -1713,9 +1713,12 @@ public abstract class BuildScriptTestBase
         public PwshResult RunCommon(string command, string before = "") =>
             Pwsh.Run($"{before}\n. '{Path.Combine(Repo, "Scripts", "_common.ps1")}'\n{command}");
 
-        /// <summary>Runs the real build.ps1 against this repo. <paramref name="before"/> sets the fakes' switches.</summary>
+        /// <summary>
+        /// Runs the real build.ps1 against this repo. <paramref name="before"/> sets the fakes' switches. A script that
+        /// ends with PowerShell's own error is caught: read from stdin, the next line would run and end with exit code 0.
+        /// </summary>
         public PwshResult Build(string arguments = "", string before = "") =>
-            Pwsh.Run($"{before}\n& '{Path.Combine(Repo, "Scripts", "build.ps1")}' {arguments}");
+            Pwsh.Run($"{before}\ntry {{ & '{Path.Combine(Repo, "Scripts", "build.ps1")}' {arguments} }} catch {{ \"unhandled: $_\"; exit 99 }}");
 
         public void Dispose() => _temp.Dispose();
 
