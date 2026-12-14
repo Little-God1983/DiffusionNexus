@@ -115,8 +115,9 @@ Write-Step "Checking prerequisites"
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
     Fail "The .NET SDK is not on your PATH." @("Install the .NET 10 SDK from https://dotnet.microsoft.com/download")
 }
-$sdk = "$(Invoke-Dotnet @('--version'))".Trim()
+$sdk = Invoke-Dotnet @('--version')
 if ($LASTEXITCODE -ne 0) {
+    $sdk | Out-Host   # the SDKs it found
     Fail "dotnet --version failed (see dotnet's message above)." @("Install the .NET 10 SDK from https://dotnet.microsoft.com/download")
 }
 Write-Ok ".NET SDK $sdk"

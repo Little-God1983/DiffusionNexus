@@ -981,17 +981,24 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
         // The plain parent of the versions holds no marker, and that is the stable root everybody has.
         using var temp = new TempFolder();
         var install = Directory.CreateDirectory(Path.Combine(temp.Path, "root", "Other-1.0", "sub")).Parent!.FullName;
-        File.WriteAllText(Path.Combine(install, "other-install.json"), "{}");
+        File.WriteAllText(Path.Combine(install, "other-install.json"), "{ \"installedAt\": \"2026-01-01\" }");
+        // Not a build's marker, only a name that ends like one. And a link that leads nowhere is no error.
+        File.WriteAllText(Path.Combine(temp.Path, "root", "npm-install.json"), "{ \"name\": \"tool\" }");
+        var dead = Path.Combine(temp.Path, "dead");
         var alias = Path.Combine(temp.Path, "alias");
 
         var result = Pwsh.RunCommon(
             $"New-Item -ItemType Junction -Path '{alias}' -Target '{Path.Combine(install, "sub")}' | Out-Null; " +
             $"\"[$(Get-InstallAbove '{Path.Combine(install, "sub", "deeper")}')]\"; " +
             $"\"[$(Get-InstallAbove '{Path.Combine(alias, "deeper")}')]\"; " +
-            $"\"[$(Get-InstallAbove '{Path.Combine(temp.Path, "root")}')]\"");
+            $"New-Item -ItemType Junction -Path '{Path.Combine(install, "out")}' -Target '{temp.Path}' | Out-Null; " +
+            $"\"[$(Get-InstallAbove '{Path.Combine(install, "out", "deeper")}')]\"; " +
+            $"\"[$(Get-InstallAbove '{Path.Combine(temp.Path, "root")}')]\"; " +
+            $"New-Item -ItemType Junction -Path '{dead}' -Target '{Directory.CreateDirectory(Path.Combine(temp.Path, "gone")).FullName}' | Out-Null; Remove-Item '{Path.Combine(temp.Path, "gone")}'; " +
+            $"\"[$(Get-InstallAbove '{Path.Combine(dead, "deeper")}')]\"");
 
         result.ExitCode.Should().Be(0, result.Output);
-        Lines(result.Output).Should().Equal($"[{install}]", $"[{install}]", "[]");
+        Lines(result.Output).Should().Equal($"[{install}]", $"[{install}]", $"[{install}]", "[]", "[]");
     }
 
     [Fact]
@@ -1062,6 +1069,7 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
 
         result.ExitCode.Should().Be(1);
         result.Output.Should().Contain("dotnet --version failed").And.NotContain("[ok] .NET SDK");
+        result.Output.Should().Contain("9.0.100 [C:\\dotnet\\sdk]", "what dotnet says is shown");
         repo.Calls.Should().NotContain(call => call.StartsWith("dotnet "));
     }
 
@@ -1120,7 +1128,7 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
 
     [Theory]
     [InlineData(@"C:\a b\", "\"C:\\a b\"")]
-    [InlineData(@"C:\", "\"C:\\\"")]
+    [InlineData(@"C:\", @"C:\")]
     [InlineData(@"C:\it's", "\"C:\\it's\"")]
     [InlineData(@"C:\it's $new", "'C:\\it''s $new'")]
     public void AFolderInAMessage_IsQuotedSoThatItCanBeTyped(string folder, string typed)
@@ -1431,17 +1439,16 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
 
     [Theory]
     [InlineData("StableVersion", "which is not a full path")]
-    [InlineData("D:StableVersion", "which is not a full path")]
-    [InlineData("<missing drive>", "this PC cannot open")]
+    [InlineData("<missing drive>:StableVersion", "which is not a full path")]
+    [InlineData(@"<missing drive>:\StableVersion", "this PC cannot open")]
     public void AStableRootThatCannotBeUsed_StopsBeforeAnythingIsBuilt(string root, string message)
     {
+        // Only a drive that is not there, and run from this test's own folder: with a check gone, the build must not
+        // go to a real folder of this PC.
         using var repo = new FakeRepo();
-        if (root == "<missing drive>")
-        {
-            root = MissingDrive() + "StableVersion";
-        }
+        root = root.Replace("<missing drive>", MissingDrive()[..1]);
 
-        var result = repo.Build(before: repo.SavedRoot(root));
+        var result = repo.Build(before: $"Set-Location -LiteralPath '{repo.Outside}'; {repo.SavedRoot(root)}");
 
         result.ExitCode.Should().Be(1);
         result.Output.Should().Contain(message).And.Contain("Settings > Yard");
@@ -2107,7 +2114,7 @@ public abstract class BuildScriptTestBase
             function dotnet {
                 $global:LASTEXITCODE = 0
                 Write-FakeCall "in $((Get-Location).ProviderPath)"
-                if ($args[0] -eq '--version') { if ($env:FAKE_SDK_MISSING) { $global:LASTEXITCODE = 1; return }; return '10.0.0-fake' }
+                if ($args[0] -eq '--version') { if ($env:FAKE_SDK_MISSING) { $global:LASTEXITCODE = 155; return '9.0.100 [C:\dotnet\sdk]' }; return '10.0.0-fake' }
                 $versions = @($args | Where-Object { "$_" -like '-p:*Version=*' })
                 Write-FakeCall ((@("dotnet", $args[0], (Split-Path -Leaf $args[1])) + $versions) -join ' ')
                 if ($args[0] -eq 'test' -and $env:FAKE_TEST_WRITES) { Set-Content -LiteralPath $env:FAKE_TEST_WRITES 'the user''s' }

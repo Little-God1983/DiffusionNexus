@@ -93,13 +93,15 @@ function Assert-StableRootSetting {
 }
 
 # The nearest folder from this one up to the drive that a build was installed in, or $null. Asked by the
-# marker's ending, so every app's install counts. The way as it is written and the real one are both
+# marker's ending, so every app's install counts, and by what is in it: a file npm wrote does not. The way as it is written and the real one are both
 # walked: the current link has the marker in it, and a link into a version hides the folders above.
 function Get-InstallAbove {
     param([string]$Path)
     foreach ($start in (Resolve-FullPath $Path), (Resolve-RealPath $Path)) {
         for ($folder = $start; $folder; $folder = [System.IO.Path]::GetDirectoryName($folder)) {
-            if (@(Get-ChildItem -LiteralPath $folder -Filter '*-install.json' -File -Force -ErrorAction SilentlyContinue).Count -gt 0) { return $folder }
+            $marker = Get-ChildItem -LiteralPath $folder -Filter '*-install.json' -File -Force -ErrorAction SilentlyContinue |
+                Where-Object { (Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue) -match '"installedAt"' }
+            if ($marker) { return $folder }
         }
     }
     return $null
@@ -157,7 +159,8 @@ function Assert-InstallRootUsable {
 # the way through build.cmd, \" would be a quote in the path.
 function Format-PathArgument {
     param([string]$Path)
-    if ($Path.Length -gt 3) { $Path = $Path.TrimEnd('\') }
+    if ($Path.Length -le 3) { return $Path }   # C:\ keeps its backslash: C: alone is the current folder there
+    $Path = $Path.TrimEnd('\')
     if ($Path -match '[$`]') { return "'" + $Path.Replace("'", "''") + "'" }
     return '"' + $Path + '"'
 }
@@ -361,6 +364,7 @@ function Get-AppProcess {
 # folder it runs in. Check $LASTEXITCODE afterwards.
 function Invoke-Dotnet {
     param([string[]]$Arguments)
+    $ErrorActionPreference = 'Continue'   # this function's own: Windows PowerShell makes an error of redirected stderr
     Push-Location -LiteralPath $RepoRoot
     try { & dotnet @Arguments }
     finally { Pop-Location }
