@@ -135,15 +135,20 @@ if ($stable) {
     Assert-InstallRootUsable $InstallRoot
     $version = Get-StableVersion -Current (Get-ReleaseVersion).Version -CommitCount (Get-CommitCount)
     $InstallDir = Get-VersionedInstallDir -InstallRoot $InstallRoot -Version $version
+    Assert-RootInPlace $InstallRoot
+    Assert-OutputsLinked $InstallRoot $InstallDir $DataDir
+    $hadLink = Test-Path -LiteralPath (Get-CurrentLinkPath $InstallRoot)
     if (Test-StableInstalled $InstallDir) {
         $leftBehind = @(Get-LeftBehind $InstallRoot $InstallDir $DataDir)
-        $running    = @(Get-EarlierRoot $InstallRoot | ForEach-Object { Get-AppProcess -AnyVersion -InstallRoot $_ })
+        $running    = @(@($InstallRoot) + @(Get-EarlierRoot $InstallRoot) | ForEach-Object { Get-AppProcess -AnyVersion -InstallRoot $_ } |
+            Where-Object { -not (Test-PathUnder $_.ExecutablePath $InstallDir) })
         if (Repair-StableInstall $InstallRoot $InstallDir $DataDir -NoShortcut:$NoShortcut) {
             $startDir = Get-CurrentLinkPath $InstallRoot
             Write-Ok "$version was already installed, so nothing was built"
             Write-Host ""
             Write-RunningApps $running $InstallDir $version
             Write-LeftBehind $leftBehind $startDir
+            Write-RealOutputs $InstallRoot $DataDir
             exit $(if ($NoShortcut -or (Test-ShortcutOpens $startDir)) { 0 } else { 1 })
         }
     }
@@ -370,7 +375,10 @@ switch ($(if ($carryMappings) { Set-MappingsLink -InstallDir $InstallDir -DataDi
     'one-off copy' { Write-Ok "$MappingsName copied from the stable version - changes in this one-off build stay here" }
     'copied'   { Write-Warn "$MappingsName copied, not shared: $InstallDir is on another drive than $DataDir, so a change there stays there" }
     'own copy' { Write-Warn "$InstallDir already has a $MappingsName of its own - left as it is, not shared" }
-    default    { Write-Note "no $MappingsName in the current version - nothing to carry over" }
+    default {
+        if ($stable -and -not $hadLink) { Write-Note "no $MappingsName in $DataDir yet - nothing to carry over" }
+        else { Write-Note "no $MappingsName in the current version - nothing to carry over" }
+    }
 }
 
 # --- make it the current version ------------------------------------------------------------
@@ -419,6 +427,16 @@ if ($stable) { Write-Host "  Build complete - DiffusionNexus $version" -Foregrou
 else         { Write-Host "  Build complete - DiffusionNexus $version (one-off)" -ForegroundColor Green }
 Write-RunningApps $running $InstallDir $version
 Write-LeftBehind $leftBehind $shortcutDir
+if ($stable) {
+    # Without a current link nothing told which version was used last, so the shared file was taken.
+    $others = @(if (-not $hadLink) { Get-OtherMappings $InstallRoot $DataDir })
+    if ($others.Count -gt 0) {
+        Write-Warn "there was no current version to ask for LoRA sort's custom mappings, and these are not the ones $version has:"
+        Format-MappingsList $others | ForEach-Object { Write-Note $_ }
+        Write-Note "to use one of them, close DiffusionNexus and copy it to $(Join-Path $shortcutDir $MappingsName)"
+    }
+    Write-RealOutputs $InstallRoot $DataDir
+}
 if ($inStartMenu) { Write-Host "  Start it from the Start Menu (Diffusion Nexus), or: " -NoNewline }
 else              { Write-Host "  Start it: " -NoNewline }
 Write-Host $exePath -ForegroundColor White

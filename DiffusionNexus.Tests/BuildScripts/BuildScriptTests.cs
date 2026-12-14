@@ -869,25 +869,295 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
         repo.Calls.Should().NotContain(call => call.StartsWith("dotnet "));
     }
 
-    [Fact]
-    public void AfterTheWholeRootWasMovedByHand_ItsLinksAreMadeAgain()
+    [Theory]
+    [InlineData("101")]
+    [InlineData("102")]
+    public void AStableRootMovedByHand_IsRefused_AndMovedBackEverythingIsThere(string commitCount)
     {
-        // A junction keeps the path it was made with: the current link and the outputs link both name the old place.
+        // A junction keeps the path it was made with. Put right here, only some of the links would follow, and the
+        // images and the mappings were split between two places. With a new commit and without one.
         using var repo = new FakeRepo();
-        repo.Build().ExitCode.Should().Be(0);
-        File.WriteAllText(Path.Combine(repo.DataDir, "outputs", "canvas-0001.png"), "an image");
+        ARootInUse(repo);
+        var moved = Path.Combine(repo.Outside, "moved");
+        Directory.Move(repo.Root, moved);
+        repo.ForgetCalls();
+        var before = State(moved);
+
+        var refused = repo.Build(before: $"{repo.SavedRoot(moved)}; $env:FAKE_COMMIT_COUNT = '{commitCount}'");
+
+        refused.ExitCode.Should().Be(1);
+        refused.Output.Should().Contain("was moved or copied by hand").And.Contain($"move this folder back to {repo.Root}");
+        refused.Output.Should().Contain("Nothing was built and nothing was changed").And.NotContain("already published");
+        repo.Calls.Should().NotContain(call => call.StartsWith("dotnet build") || call.StartsWith("shortcut"));
+        State(moved).Should().Equal(before);
+
+        Directory.Move(moved, repo.Root);
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '102'").ExitCode.Should().Be(0);
+        File.ReadAllText(Path.Combine(repo.CurrentLink, "mappings.xml")).Should().Be("<newest />");
+        File.Exists(Path.Combine(repo.CurrentLink, "outputs", "canvas-0001.png")).Should().BeTrue();
+    }
+
+    [Fact]
+    public void TheNewPlaceAfterAMovedRoot_HasTheImagesAndTheNewestMappings()
+    {
+        // The other way out of the refusal, followed step by step.
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        var moved = Path.Combine(repo.Outside, "moved");
+        Directory.Move(repo.Root, moved);
+        var empty = Directory.CreateDirectory(Path.Combine(repo.Outside, "empty")).FullName;
+
+        var refused = repo.Build(before: $"{repo.SavedRoot(moved)}; $env:FAKE_COMMIT_COUNT = '102'");
+
+        var lines = Lines(refused.Output);
+        lines.Should().Contain($"2. Copy {Path.Combine(moved, "DiffusionNexus-data")} into it.");
+        // Newest first, and the shared one is in the list too, so that an old leftover is not taken over it.
+        var files = lines.Where(line => line.EndsWith("mappings.xml")).Select(line => line[(line.IndexOf("  ", StringComparison.Ordinal) + 2)..]).ToArray();
+        files.Should().Equal(Path.Combine(moved, "DiffusionNexus-0.11.0.101", "mappings.xml"), Path.Combine(moved, "DiffusionNexus-data", "mappings.xml"));
+        Directory.Move(Path.Combine(moved, "DiffusionNexus-data"), Path.Combine(empty, "DiffusionNexus-data"));
+        File.Copy(files[0], Path.Combine(empty, "DiffusionNexus-data", "mappings.xml"), overwrite: true);
+
+        var result = repo.Build(before: $"{repo.SavedRoot(empty)}; $env:FAKE_COMMIT_COUNT = '102'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        File.ReadAllText(Path.Combine(empty, "DiffusionNexus", "mappings.xml")).Should().Be("<newest />");
+        File.Exists(Path.Combine(empty, "DiffusionNexus", "outputs", "canvas-0001.png")).Should().BeTrue();
+    }
+
+    [Fact]
+    public void AfterAMovedRoot_MappingsTheUserDeletedAreNotAdvisedBack()
+    {
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        File.Delete(Path.Combine(repo.CurrentLink, "mappings.xml"));
         var moved = Path.Combine(repo.Outside, "moved");
         Directory.Move(repo.Root, moved);
 
         var result = repo.Build(before: repo.SavedRoot(moved));
 
+        result.Output.Should().Contain("Delete mappings.xml from that copy if you deleted your custom mappings");
+        result.Output.Should().NotContain("Copy the newest of these");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ACopyWhoseLinksLeadToTheOriginal_IsRefused(bool withItsCurrentLink)
+    {
+        // robocopy /SJ keeps the links. The app started from the copy saved into the original, or the version folder
+        // alone did, with the current link deleted.
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        var copy = Path.Combine(repo.Outside, "copy");
+        Cmd.Run($"/c robocopy \"{repo.Root}\" \"{copy}\" /E /SJ /NJH /NJS").ExitCode.Should().BeLessThan(8);
+        if (!withItsCurrentLink)
+        {
+            Directory.Delete(Path.Combine(copy, "DiffusionNexus"));
+        }
+
+        var before = State(copy);
+        var result = repo.Build(before: $"{repo.SavedRoot(copy)}; $env:FAKE_COMMIT_COUNT = '101'");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain("was moved or copied by hand").And.Contain("The original is still there");
+        result.Output.Should().Contain($"2. Copy {repo.DataDir} into it.");
+        result.Output.Should().Contain($"'{repo.Root}', 'User')");
+        State(copy).Should().Equal(before);
+    }
+
+    [Fact]
+    public void ACopyWhoseLinksBecameFolders_IsRefusedUntilItsImagesAreLookedAt()
+    {
+        // The Explorer and robocopy /E do this. "Already published" left the images in the version folder, for the
+        // user to delete with it.
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        var copy = Path.Combine(repo.Outside, "copy");
+        Cmd.Run($"/c robocopy \"{repo.Root}\" \"{copy}\" /E /NJH /NJS").ExitCode.Should().BeLessThan(8);
+        var link = Path.Combine(copy, "DiffusionNexus");
+        var outputs = Path.Combine(copy, "DiffusionNexus-0.11.0.101", "outputs");
+        File.WriteAllText(Path.Combine(outputs, "canvas-0002.png"), "saved since");
+        var sameCommit = $"{repo.SavedRoot(copy)}; $env:FAKE_COMMIT_COUNT = '101'";
+
+        var folderForLink = repo.Build(before: sameCommit);
+        Directory.Delete(link, recursive: true);
+        var folderForOutputs = repo.Build(before: sameCommit);
+        File.Move(Path.Combine(outputs, "canvas-0002.png"), Path.Combine(copy, "DiffusionNexus-data", "outputs", "canvas-0002.png"));
+        File.Delete(Path.Combine(outputs, "canvas-0001.png"));
+        var emptyOutputs = repo.Build(before: sameCommit);
+        Directory.Delete(outputs);
+        var result = repo.Build(before: sameCommit);
+
+        folderForLink.ExitCode.Should().Be(1);
+        folderForLink.Output.Should().Contain("A copy of the stable folder turns that link into a folder").And.NotContain("clone");
+        folderForOutputs.ExitCode.Should().Be(1);
+        folderForOutputs.Output.Should().Contain($"{outputs} is a folder").And.Contain("It holds 2 file(s)").And.NotContain("already published");
+        emptyOutputs.Output.Should().Contain($"{outputs} is a folder").And.Contain("It holds no files. Delete it");
         result.ExitCode.Should().Be(0, result.Output);
-        var link = Path.Combine(moved, "DiffusionNexus");
-        File.Exists(Path.Combine(link, ExeName)).Should().BeTrue();
-        File.Exists(Path.Combine(link, "outputs", "canvas-0001.png")).Should().BeTrue();
-        repo.ShortcutTarget.Should().Be(Path.Combine(link, ExeName));
+        // Version 100 still has its folder: named, and left alone.
+        result.Output.Should().Contain(Path.Combine(copy, "DiffusionNexus-0.11.0.100", "outputs") + " is a folder with files in it");
+        File.Exists(Path.Combine(link, "outputs", "canvas-0002.png")).Should().BeTrue();
+        File.ReadAllText(Path.Combine(link, "mappings.xml")).Should().Be("<newest />");
+    }
+
+    [Fact]
+    public void AnOutputsFolderInTheVersionTheStartMenuOpens_StopsTheNextVersionToo()
+    {
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        var outputs = Path.Combine(repo.VersionFolder("0.11.0.100"), "outputs");
+        Directory.Delete(outputs);
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(outputs).FullName, "canvas-0001.png"), "an image");
+        repo.ForgetCalls();
+
+        var result = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain($"{outputs} is a folder").And.Contain("It holds 1 file(s)");
+        repo.Calls.Should().NotContain(call => call.StartsWith("dotnet build"));
+    }
+
+    [Fact]
+    public void WithoutACurrentLink_MappingsThatAreNotTheSharedOnesAreNamed()
+    {
+        // Nothing tells which version was used last. The build said there was nothing to carry over.
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        var own = Path.Combine(repo.VersionFolder("0.11.0.100"), "mappings.xml");
+        File.WriteAllText(own, "<mine />");
+        Directory.Delete(repo.CurrentLink);
+
+        var result = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'");
+        var next = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '102'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        Lines(result.Output).Should().Contain(line => line.EndsWith("  " + own));
+        result.Output.Should().Contain($"copy it to {Path.Combine(repo.CurrentLink, "mappings.xml")}").And.NotContain("in the current version - nothing");
+        next.ExitCode.Should().Be(0, next.Output);
+        next.Output.Should().NotContain(own);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheOutputsLinkOfAnInstalledVersion_IsPutBack(bool itIsGone)
+    {
+        // The link itself deleted by hand, or the shared folder it leads to: the app cannot write through a dead link.
+        using var repo = new FakeRepo();
+        repo.Build().ExitCode.Should().Be(0);
+        var outputs = Path.Combine(repo.VersionFolder("0.11.0.2483"), "outputs");
+        Directory.Delete(itIsGone ? outputs : Path.Combine(repo.DataDir, "outputs"));
+
+        var result = repo.Build();
+
+        result.ExitCode.Should().Be(0, result.Output);
+        result.Output.Should().Contain($"{outputs} led nowhere and leads to");
+        new DirectoryInfo(outputs).LinkTarget.Should().Be(Path.Combine(repo.DataDir, "outputs"));
+        Directory.Exists(Path.Combine(repo.DataDir, "outputs")).Should().BeTrue();
         repo.Calls.Count(call => call.StartsWith("dotnet build")).Should().Be(1);
     }
+
+    [Fact]
+    public void ACurrentLinkToADeletedVersion_GivesWayToTheInstalledOne()
+    {
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'").ExitCode.Should().Be(0);
+        var old = repo.VersionFolder("0.11.0.100");
+        Directory.Delete(repo.CurrentLink);
+        Pwsh.Run($"New-Item -ItemType Junction -Path '{repo.CurrentLink}' -Target '{old}' | Out-Null").ExitCode.Should().Be(0);
+        FakeRepo.DeleteVersion(old);
+
+        var result = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        repo.CurrentLinkTarget.Should().Be(repo.VersionFolder("0.11.0.101"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ARepair_NamesAnAppOfThisRootThatRunsAnotherVersion(bool anotherVersion)
+    {
+        // Somebody went back to 100, runs it through the link, and then deletes the link to go on with 101. Once the
+        // link is made again, the path the app was started by leads to 101, whatever it runs.
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'").ExitCode.Should().Be(0);
+        Directory.Delete(repo.CurrentLink);
+        var exe = Path.Combine(anotherVersion ? repo.CurrentLink : repo.VersionFolder("0.11.0.101"), ExeName);
+
+        var result = repo.Build(before: $"$env:FAKE_COMMIT_COUNT = '101'; $env:FAKE_RUNNING_FROM = '{exe}'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        result.Output.Contains("was started through " + repo.CurrentLink).Should().Be(anotherVersion, result.Output);
+        result.Output.Should().NotContain("is still running from");
+    }
+
+    [Fact]
+    public void AnAppOfTheSameVersionInAnotherRoot_IsNotToldToRestart()
+    {
+        using var repo = new FakeRepo();
+        repo.Build().ExitCode.Should().Be(0);
+        var exe = Path.Combine(repo.CurrentLink, ExeName);
+
+        var result = repo.Build(before: $"{repo.SavedRoot(Path.Combine(repo.Outside, "stable here"))}; $env:FAKE_RUNNING_FROM = '{exe}'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        result.Output.Should().Contain($"still running from {exe} (PID 4242) - the same version").And.NotContain("restart it");
+    }
+
+    [Theory]
+    [InlineData(true, "puts the link back")]
+    [InlineData(false, "rebuilds it")]
+    public void ACurrentLinkThatCannotBeMade_SaysWhatTheNextRunDoes(bool installed, string nextRun)
+    {
+        using var temp = new TempFolder();
+        var folder = Path.Combine(temp.Path, "DiffusionNexus-0.11.0.9");
+
+        var result = Pwsh.RunCommon(
+            $"Write-InstallMarker '{folder}' '0.11.0.9' {(installed ? "-Complete" : "")}; function New-Item {{ throw 'the junction is refused' }}; " +
+            $"Set-CurrentLink '{temp.Path}' '{folder}'");
+
+        result.ExitCode.Should().Be(1, result.Output);
+        result.Output.Should().Contain("the next run of this commit " + nextRun);
+    }
+
+    [Fact]
+    public void AnOutputsLinkThatCannotBeMade_IsSaidInWords()
+    {
+        using var repo = new FakeRepo();
+        repo.Build().ExitCode.Should().Be(0);
+        Directory.Delete(Path.Combine(repo.VersionFolder("0.11.0.2483"), "outputs"));
+
+        var result = repo.Build(before: $"$env:FAKE_NO_JUNCTION_TO = '{Path.Combine(repo.DataDir, "outputs")}'");
+
+        result.ExitCode.Should().Be(1, result.Output);
+        result.Output.Should().Contain("Could not make the link").And.Contain("the junction is refused");
+    }
+
+    /// <summary>
+    /// Two versions and an image. The shared mappings are older than those of the current version, where the user deleted
+    /// all and made new ones: the file there is no longer the shared one.
+    /// </summary>
+    private static void ARootInUse(FakeRepo repo)
+    {
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        File.WriteAllText(Path.Combine(repo.CurrentLink, "mappings.xml"), "<older />");
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'").ExitCode.Should().Be(0);
+        var own = Path.Combine(repo.VersionFolder("0.11.0.101"), "mappings.xml");
+        File.Delete(own);
+        File.WriteAllText(own, "<newest />");
+        File.SetLastWriteTimeUtc(Path.Combine(repo.DataDir, "mappings.xml"), DateTime.UtcNow.AddDays(-1));
+        File.WriteAllText(Path.Combine(repo.DataDir, "outputs", "canvas-0001.png"), "an image");
+    }
+
+    /// <summary>Everything in a folder, with where each link leads; a link is not followed.</summary>
+    private static string[] State(string folder) =>
+        [.. Directory.EnumerateFileSystemEntries(folder, "*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint })
+            .Concat(new DirectoryInfo(folder).EnumerateDirectories("*", SearchOption.TopDirectoryOnly).SelectMany(child => child.LinkTarget is null ? child.EnumerateDirectories() : [child])
+                .Where(child => child.LinkTarget is not null).Select(child => $"{child.FullName} -> {child.LinkTarget}"))
+            .Order(StringComparer.Ordinal)];
 
     [Fact]
     public void AMissingCurrentLink_IsPutBack_AndOneToAnotherVersionStays()

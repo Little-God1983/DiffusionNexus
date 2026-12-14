@@ -66,6 +66,17 @@ What to do with them:
 
 Delete the old folder only when you have what you want from its `DiffusionNexus-data`.
 
+**Do not move or copy the stable folder itself.** The links in it keep the path they were made with, so the
+app would save images and mappings in the old place while a build starts new ones in the new one. The script
+refuses such a folder before it builds or changes anything, and says how to go on: move it back (or, if it
+is a copy, set the stable folder back to the original), or set an empty folder and copy
+`DiffusionNexus-data` into it. It also names every version with a `mappings.xml` that is not the shared one,
+with its date, so you can take the newest along.
+
+A copy made with the Explorer turns the links into folders. The script names those too: the `DiffusionNexus`
+folder where the link belongs, and an `outputs` that is a folder in the current version, stop the build. In
+an older version it is a warning at the end. Look for images in them before you delete anything.
+
 ### The version
 
 The version is the `Major.Minor.Build` the next release will get, plus the number of commits on
@@ -77,11 +88,11 @@ Each new commit on `develop` gets a new number, so it gets a new folder. Buildin
 twice is refused. Merge something new first. What is missing from such a version is put back, and
 nothing is built:
 
-- The `DiffusionNexus` link, when it is gone or leads to a folder that is gone. A link to another version
+- The `DiffusionNexus` link, when it is gone or leads to a version you deleted. A link to another version
   that is there stays: you went back to that one.
 - The Start Menu entry, when it is gone or opens anything but that link. So changing the stable folder and
   changing it back works without a new commit. `-NoShortcut` leaves the entry alone.
-- The version's `outputs` link, when it leads nowhere, as it does after you moved the whole stable folder.
+- The version's `outputs` link, when it is gone, or the shared folder it leads to is.
 
 A version whose folder or exe you deleted is built again.
 
