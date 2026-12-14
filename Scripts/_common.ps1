@@ -29,16 +29,28 @@ $script:UiProject = Join-Path $RepoRoot 'DiffusionNexus.UI\DiffusionNexus.UI.csp
 # to the shared data folder beside the versions, so a new version folder holds program files only.
 $script:AppName            = 'DiffusionNexus'
 $script:DefaultInstallRoot = 'E:\StableVersion'
+# The user environment variable that names another stable root on this PC, for all the apps' scripts
+# at once (#707). CodeSwitchX sets it in Settings > Yard, and its Yard reads this line and the one
+# above as plain text.
+$script:InstallRootVariable = 'STABLE_VERSION_ROOT'
 $script:ReleaseBranch      = 'develop'
 $script:PropsPath          = Join-Path $RepoRoot 'Directory.Build.props'
 $script:AppExeName         = 'DiffusionNexus.UI.exe'
 $script:ShortcutName       = 'Diffusion Nexus.lnk'
 $script:OutputsName        = 'outputs'
 $script:MappingsName       = 'mappings.xml'
+# A database next to the exe is used instead of the one in %LocalAppData% (DiffusionNexusCoreDbContext,
+# portable mode). SQLite keeps -wal and -shm files beside it.
+$script:DatabaseName       = 'Diffusion_Nexus-core.db'
 
 # build.ps1 drops this in the install folder. Nothing is ever deleted from a folder that does
 # not carry it, so a mistyped -InstallDir cannot take out a neighbouring release.
 $script:InstallMarkerName = 'diffusionnexus-install.json'
+
+# A folder for a test build, as the messages suggest one. On the Windows drive, which every PC has.
+$script:OneOffExample = "$env:SystemDrive\Builds\$AppName-test"
+# The same for the stable root: a fixed D:\ could be the very drive that is missing.
+$script:RootExample = "$env:SystemDrive\StableVersion"
 
 function Write-Step { param([string]$Message) Write-Host ""; Write-Host "==> $Message" -ForegroundColor Cyan }
 function Write-Note { param([string]$Message) Write-Host "    $Message" -ForegroundColor DarkGray }
@@ -52,6 +64,111 @@ function Fail {
     foreach ($hint in $Hints) { Write-Host "        $hint" -ForegroundColor Yellow }
     Write-Host ""
     exit 1
+}
+
+# The stable root of this PC: what the user environment variable says, else the default. Only the
+# saved value counts, never this process's copy of it: a terminal or an app that was open before the
+# variable changed, or was taken away, still hands its old copy down, and the build would go to
+# another folder than the one CodeSwitchX's Yard looks in.
+function Get-StableRoot {
+    param([string]$Variable, [string]$Default)
+    $saved = "$([Environment]::GetEnvironmentVariable($Variable, 'User'))".Trim()
+    if ($saved) { return $saved }
+    return $Default
+}
+# The root without the variable is kept: builds made before it was set are still there, and so is the
+# user's data, so it stays closed to one-off builds.
+$script:BuiltInInstallRoot = $DefaultInstallRoot
+$script:DefaultInstallRoot = Get-StableRoot $InstallRootVariable $DefaultInstallRoot
+
+# A variable that names no full path would mean another folder for every folder the script is run
+# from. Asked by build.ps1, not while this file loads: an exit in a dot-sourced file need not end the
+# script, and release.yml loads this file too.
+function Assert-StableRootSetting {
+    if ($DefaultInstallRoot -match '^([A-Za-z]:[\\/]|[\\/]{2})') { return }
+    Fail "The environment variable $InstallRootVariable says '$DefaultInstallRoot', which is not a full path." @(
+        "Set it to a folder such as ${RootExample}: in CodeSwitchX under Settings > Yard, or with",
+        "  [Environment]::SetEnvironmentVariable('$InstallRootVariable', '$RootExample', 'User')"
+    )
+}
+
+# The nearest folder from this one up to the drive that a build was installed in, or $null. Asked by the
+# marker's ending, so every app's install counts, and by what is in it: a file npm wrote does not. The
+# way as it is written and the real one are both walked: the current link has the marker in it, and a link
+# into a version hides the folders above.
+function Get-InstallAbove {
+    param([string]$Path)
+    foreach ($start in (Resolve-FullPath $Path), (Resolve-RealPath $Path)) {
+        for ($folder = $start; $folder; $folder = [System.IO.Path]::GetDirectoryName($folder)) {
+            $marker = Get-ChildItem -LiteralPath $folder -Filter '*-install.json' -File -Force -ErrorAction SilentlyContinue |
+                Where-Object { (Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue) -match '"installedAt"' }
+            if ($marker) { return $folder }
+        }
+    }
+    return $null
+}
+
+# Before anything is built: the root has to be there, outside the repo, and on a drive that can hold
+# the links. A network share and an exFAT drive cannot hold a junction, and without this every build
+# would build, test and publish and only then fail. So one is made and taken away again.
+function Assert-InstallRootUsable {
+    param([string]$InstallRoot)
+    $hints = @(
+        "Choose another folder for this PC: in CodeSwitchX under Settings > Yard, or with",
+        "  [Environment]::SetEnvironmentVariable('$InstallRootVariable', '$RootExample', 'User')",
+        "Nothing was built."
+    )
+    $top = [System.IO.Path]::GetPathRoot($InstallRoot)
+    if (-not (Test-Path -LiteralPath $top)) {
+        Fail "Stable builds go to $InstallRoot, and this PC cannot open $top." $hints
+    }
+    if (Test-PathUnder $InstallRoot $RepoRoot -OrEqual) {
+        Fail "Stable builds go to $InstallRoot, which is inside the repo ($RepoRoot)." (
+            @("Publishing into the repo makes every later build copy the last build into itself.") + $hints)
+    }
+    $install = Get-InstallAbove $InstallRoot
+    if ($install) {
+        Fail "Stable builds go to $InstallRoot, which is in an installed version ($install)." (
+            @("The new version would go with that one when you delete it, and so would your data beside it.") + $hints)
+    }
+    $current = Get-CurrentLinkPath $InstallRoot
+    if ((Test-Path -LiteralPath $current) -and -not (Get-DirectoryLinkTarget $current)) {
+        if ((Test-OurInstall $current) -or -not (Test-DirectoryHasContent $current)) {
+            Fail "Stable builds go to $InstallRoot, and $current is a folder there, not the link to the newest version." (
+                @("A copy of the stable folder turns that link into a folder. Look for images in its $OutputsName and for its $MappingsName before you delete it,",
+                "take what you want to keep out of it, delete it, then run the build again.") + $hints)
+        }
+        Fail "Stable builds go to $InstallRoot, and $current is a folder of its own there, not the link to the newest version." (
+            @("With a root such as D:\Repos it is a clone of this repo. The link could not be made, and CodeSwitchX's Yard would not see the build.") + $hints)
+    }
+    $probe = Join-Path $InstallRoot "$AppName-link-test-$PID"
+    try {
+        # Not New-Item: Windows PowerShell 5.1 refuses a drive root there, also one that exists.
+        [System.IO.Directory]::CreateDirectory($InstallRoot) | Out-Null
+        New-Item -ItemType Junction -Path $probe -Target $InstallRoot | Out-Null
+    }
+    catch {
+        Fail "Stable builds go to $InstallRoot, and no folder link can be made there - $($_.Exception.Message)" (
+            @("The Start Menu entry opens the newest version through such a link. A network share and an exFAT drive cannot hold one.") + $hints)
+    }
+    try { Remove-DirectoryLink $probe }
+    catch {
+        Fail "The trial link $probe could not be removed - $($_.Exception.Message)" @(
+            "Delete that link by hand (the link only, it points at the folder it is in), then run the build again.",
+            "Nothing was built."
+        )
+    }
+}
+
+# A path as it is typed behind a switch. In double quotes, which PowerShell and a Command Prompt both take off;
+# in single quotes only a path PowerShell would change inside double ones. Without a backslash at its end: on
+# the way through build.cmd, \" would be a quote in the path.
+function Format-PathArgument {
+    param([string]$Path)
+    if ($Path.Length -le 3) { return $Path }   # C:\ keeps its backslash: C: alone is the current folder there
+    $Path = $Path.TrimEnd('\')
+    if ($Path -match '[$`]') { return "'" + $Path.Replace("'", "''") + "'" }
+    return '"' + $Path + '"'
 }
 
 # Absolute path, with no requirement that it already exists.
@@ -214,6 +331,17 @@ function Test-VersionFolderName {
     return $Name -match ('^' + [regex]::Escape($AppName) + '-\d')
 }
 
+# True for a file directly in one of our versioned folders: the folder directly under the root, named
+# as a version and with our marker in it. The marker is asked for because a worktree of this repo can
+# have such a name too (D:\Repos\DiffusionNexus-707), and a build in there is not the stable one.
+# The root's backslash is trimmed on both sides: a root can be a whole drive, D:\.
+function Test-VersionedInstallPath {
+    param([string]$Path, [string]$InstallRoot)
+    $folder = [System.IO.Path]::GetDirectoryName((Resolve-RealPath $Path))
+    if ("$([System.IO.Path]::GetDirectoryName($folder))".TrimEnd('\') -ine (Resolve-RealPath $InstallRoot).TrimEnd('\')) { return $false }
+    return (Test-VersionFolderName ([System.IO.Path]::GetFileName($folder))) -and (Test-OurInstall $folder)
+}
+
 # DiffusionNexus processes started from this install folder. With -AnyVersion, every one started from
 # a versioned folder under the root or through the current link - "the stable build". A Debug build
 # from the repo is never among them, nor the old single exe that sits directly in the root.
@@ -225,17 +353,27 @@ function Get-AppProcess {
     # junction, a subst drive - so real paths are compared, never the spelling.
     if ($AnyVersion) {
         # Exactly our folders: the current link itself, or a versioned folder directly under the
-        # real root. Not a neighbour whose name happens to start the same way.
+        # real root. Not a neighbour whose name happens to start the same way. A real folder of the
+        # link's name is not our link: with a root such as D:\Repos it is a clone of this repo, and
+        # the Debug build running from it is not the stable one.
         $current = Get-CurrentLinkPath $InstallRoot
-        $root    = (Resolve-RealPath $InstallRoot).TrimEnd('\')
+        $isLink  = (Get-DirectoryLinkTarget $current) -or -not (Test-Path -LiteralPath $current)
         return @($all | Where-Object {
-            $folder = [System.IO.Path]::GetDirectoryName((Resolve-RealPath $_.ExecutablePath))
-            (Test-PathUnder $_.ExecutablePath $current) -or
-            (([System.IO.Path]::GetDirectoryName($folder) -ieq $root) -and (Test-VersionFolderName (Split-Path -Leaf $folder)))
+            ($isLink -and (Test-PathUnder $_.ExecutablePath $current)) -or (Test-VersionedInstallPath $_.ExecutablePath $InstallRoot)
         })
     }
-    $exePath = Join-Path (Resolve-FullPath $InstallDir) $AppExeName
+    $exePath = [System.IO.Path]::Combine((Resolve-FullPath $InstallDir), $AppExeName)
     return @($all | Where-Object { Test-SamePath $_.ExecutablePath $exePath })
+}
+
+# From the repo, wherever the script was started: dotnet takes the SDK version from the global.json of the
+# folder it runs in. Check $LASTEXITCODE afterwards.
+function Invoke-Dotnet {
+    param([string[]]$Arguments)
+    $ErrorActionPreference = 'Continue'   # this function's own: Windows PowerShell makes an error of redirected stderr
+    Push-Location -LiteralPath $RepoRoot
+    try { & dotnet @Arguments }
+    finally { Pop-Location }
 }
 
 # git with this script's error handling switched off for the call. Windows PowerShell 5.1, which the .cmd
@@ -261,12 +399,53 @@ function Get-HeadCommit {
     return $commit
 }
 
+function Get-ShortcutPath { return Join-Path ([Environment]::GetFolderPath('Programs')) $ShortcutName }
+
+# The exe the Start Menu entry opens right now, or '' without an entry. Asked before the entry is
+# written: it tells which stable root this PC's last build went to.
+function Get-ShortcutTarget {
+    $linkPath = Get-ShortcutPath
+    if (-not (Test-Path -LiteralPath $linkPath)) { return '' }
+    try { return "$((New-Object -ComObject WScript.Shell).CreateShortcut($linkPath).TargetPath)" }
+    catch { return '' }
+}
+
+# True when the Start Menu entry opens the app through this folder, the current link as a rule. The
+# folder's own name is compared and only the root above it by where it really is: an entry that names
+# the version folder itself opens the same exe today and the old one after the next build.
+function Test-ShortcutOpens {
+    param([string]$StartDir)
+    $target = Get-ShortcutTarget
+    if (-not $target) { return $false }
+    $folder = [System.IO.Path]::GetDirectoryName($target)
+    $root   = if ($folder) { [System.IO.Path]::GetDirectoryName($folder) }
+    if (-not $root) { return $false }
+    return ([System.IO.Path]::GetFileName($target) -ieq $AppExeName) -and
+        ([System.IO.Path]::GetFileName($folder) -ieq [System.IO.Path]::GetFileName($StartDir)) -and
+        (Test-SamePath $root ([System.IO.Path]::GetDirectoryName($StartDir)))
+}
+
+# Writes the entry and says so. A failure is a warning: the build is installed and current by then, the
+# rest of what there is to say must still be said, and the next run writes the entry
+# (Repair-StableInstall). Returns $true when it is written.
+function Set-StartMenuShortcut {
+    param([string]$InstallDir)
+    try { $linkPath = Write-StartMenuShortcut $InstallDir }
+    catch {
+        Write-Warn "the Start Menu entry could not be written - $($_.Exception.Message)"
+        Write-Note "the build itself is installed. Run this again to write only the entry:  .\Scripts\build.cmd"
+        return $false
+    }
+    Write-Ok "Start Menu shortcut at $linkPath"
+    Write-Note "right-click it in the Start Menu and choose 'Pin to taskbar'"
+    return $true
+}
+
 # A Start Menu entry the user can pin to the taskbar with a right-click. Pinning itself
 # cannot be scripted on Windows 11.
 function Write-StartMenuShortcut {
     param([string]$InstallDir)
-    $programs = [Environment]::GetFolderPath('Programs')
-    $linkPath = Join-Path $programs $ShortcutName
+    $linkPath = Get-ShortcutPath
     $shell    = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut($linkPath)
     $shortcut.TargetPath       = Join-Path $InstallDir $AppExeName
@@ -296,7 +475,7 @@ function Get-DirectoryLinkTarget {
 # another app's.
 function Read-InstallMarker {
     param([string]$InstallDir)
-    $path = Join-Path $InstallDir $InstallMarkerName
+    $path = [System.IO.Path]::Combine($InstallDir, $InstallMarkerName)
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     try { $marker = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json }
     catch { return $null }
@@ -332,24 +511,274 @@ function Test-InstallCurrent {
     return (Test-SamePath $target $InstallDir)
 }
 
+# True for a version that is installed: its program is there, and it was made current. The marker says
+# so, or the link itself, for a run that died between moving the link and marking the folder. The
+# program is asked for because the link outlives a folder deleted by hand: without it, a version that
+# is gone was refused as "already published" until develop got a new commit.
+function Test-StableInstalled {
+    param([string]$InstallDir)
+    if (-not (Test-Path -LiteralPath ([System.IO.Path]::Combine($InstallDir, $AppExeName)) -PathType Leaf)) { return $false }
+    return (Test-InstallComplete $InstallDir) -or (Test-InstallCurrent $InstallDir)
+}
+
+# Takes the current link away when it points at this folder and the version is not installed there any
+# more. It opens nothing as it is, and left in place it would make a rebuild that stops half-way count
+# as installed. Returns $true when there was one.
+function Remove-DeadCurrentLink {
+    param([string]$InstallDir)
+    if (-not (Test-InstallCurrent $InstallDir) -or (Test-StableInstalled $InstallDir)) { return $false }
+    Remove-DirectoryLink (Get-CurrentLinkPath (Split-Path -Parent $InstallDir))
+    return $true
+}
+
+# Puts back what can be missing from an installed version. The same commit gives the same number, so
+# without this a missing link or entry would have to wait for a new commit.
+#  - The current link, when there is none or it leads to a version that was deleted by hand. A link that
+#    leads to another version stays: somebody went back to that one.
+#  - The version's outputs link, when it is gone, or when the shared folder it leads to is.
+# A link that leads out of this root never gets here (Assert-RootInPlace).
+#  - The Start Menu entry, when there is none (a failed write, a -NoShortcut) or it opens anything but
+#    this root's current link: the stable folder was changed and changed back.
+# Says what it did. Returns $true when something was missing.
+function Repair-StableInstall {
+    param([string]$InstallRoot, [string]$InstallDir, [string]$DataDir, [switch]$NoShortcut)
+    $repaired = $false
+    # Test-Path is true for a junction whose target is gone, so the target is asked as well.
+    $outputs = Join-Path $InstallDir $OutputsName
+    $leadsTo = Get-DirectoryLinkTarget $outputs
+    if (-not (Test-Path -LiteralPath $outputs) -or ($leadsTo -and -not (Test-Path -LiteralPath $leadsTo))) {
+        Set-OutputsLink -InstallDir $InstallDir -DataDir $DataDir
+        Write-Ok "$outputs led nowhere and leads to $(Join-Path $DataDir $OutputsName) again"
+        $repaired = $true
+    }
+    $linkPath = Get-CurrentLinkPath $InstallRoot
+    $leadsTo  = Get-DirectoryLinkTarget $linkPath
+    if (-not (Test-Path -LiteralPath $linkPath) -or ($leadsTo -and -not (Test-Path -LiteralPath $leadsTo))) {
+        [void](Set-CurrentLink -InstallRoot $InstallRoot -Target $InstallDir)
+        Write-Ok "$linkPath led nowhere and opens $InstallDir again"
+        $repaired = $true
+    }
+    if (-not $NoShortcut -and -not (Test-ShortcutOpens $linkPath)) {
+        $opened = Get-ShortcutTarget
+        Write-Note $(if ($opened) { "the Start Menu entry opened $opened" } else { "there was no Start Menu entry" })
+        [void](Set-StartMenuShortcut $linkPath)
+        $repaired = $true
+    }
+    return $repaired
+}
+
+# The folders of the versions in a stable root, by their name and our marker.
+function Get-VersionFolder {
+    param([string]$InstallRoot)
+    Get-ChildItem -LiteralPath $InstallRoot -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { (Test-VersionFolderName $_.Name) -and (Test-OurInstall $_.FullName) } | ForEach-Object { $_.FullName }
+}
+
+# Every mappings.xml in the version folders of these roots that is not what this shared file holds.
+function Get-OtherMappings {
+    param([string[]]$InstallRoot, [string]$DataDir)
+    $shared = Join-Path $DataDir $MappingsName
+    foreach ($root in $InstallRoot) {
+        foreach ($folder in @(Get-VersionFolder $root)) {
+            $own = Join-Path $folder $MappingsName
+            if (-not (Test-Path -LiteralPath $own -PathType Leaf)) { continue }
+            if ((Test-Path -LiteralPath $shared -PathType Leaf) -and (Test-SameContent $own $shared)) { continue }
+            Get-Item -LiteralPath $own
+        }
+    }
+}
+
+# One line per mappings.xml, newest first: the date says which one was saved last.
+function Format-MappingsList {
+    param($File)
+    $File | Sort-Object LastWriteTime -Descending | ForEach-Object { "  $($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))  $($_.FullName)" }
+}
+
+# Every different mappings.xml of these stable roots, in a version folder or shared, newest first. Of those
+# with the same content only the newest. Two hard links of one file can have two dates: the folder entry of the
+# one that was not written through is brought up to date later.
+function Get-DistinctMappings {
+    param([string[]]$InstallRoot)
+    $files = foreach ($root in $InstallRoot) {
+        foreach ($folder in @(Get-VersionFolder $root) + (Get-DataDir $root)) {
+            $path = [System.IO.Path]::Combine($folder, $MappingsName)
+            if (Test-Path -LiteralPath $path -PathType Leaf) { Get-Item -LiteralPath $path }
+        }
+    }
+    $kept = @()
+    foreach ($file in @($files | Sort-Object LastWriteTime -Descending)) {
+        if (@($kept | Where-Object { Test-SameContent $_.FullName $file.FullName }).Count -eq 0) { $kept += $file }
+    }
+    return $kept
+}
+
+# What going on with $To would leave behind in $From: one line for the files $To does not have, and one for
+# those it has with another content, a .favorites.json say. Both are outputs folders.
+function Get-UnsharedOutputs {
+    param([string]$From, [string]$To)
+    if (-not (Test-Path -LiteralPath $From -PathType Container)) { return }
+    $missing = 0
+    $other   = 0
+    # Not Get-ChildItem: it writes an 8.3 name in $From out long, and the rest of the path is cut off by length.
+    foreach ($path in [System.IO.Directory]::GetFiles($From, '*', 'AllDirectories')) {
+        $file  = New-Object System.IO.FileInfo $path
+        $there = New-Object System.IO.FileInfo ([System.IO.Path]::Combine($To, $path.Substring($From.Length).TrimStart('\')))
+        if (-not $there.Exists) { $missing++ }
+        elseif ($file.Length -ne $there.Length -or
+            ($file.LastWriteTimeUtc -ne $there.LastWriteTimeUtc -and -not (Test-SameContent $file.FullName $there.FullName))) { $other++ }
+    }
+    if ($missing -gt 0) { "  $missing file(s) of $From are not in $To." }
+    if ($other -gt 0)   { "  $other file(s) of $From are in $To under the same name with another content. Do not copy those over." }
+}
+
+# A stable folder that was moved or copied by hand is refused before anything is built or put right. Its
+# links keep the path they were made with: the current link, and the outputs link of every version. The app
+# would go on saving images and mappings in the old place, or nowhere, while a build starts new ones here,
+# and no later build could tell which are the user's. A link to something in this root is fine, also to
+# something that is gone.
+# Which of the two places has the user's files cannot be told from the links: a build at the old place after
+# the move makes them lead somewhere again. So both are looked through, and what either way would leave
+# behind is said before the ways.
+function Assert-RootInPlace {
+    param([string]$InstallRoot)
+    $linkPath = Get-CurrentLinkPath $InstallRoot
+    $outside  = @(@($linkPath) + @(Get-VersionFolder $InstallRoot | ForEach-Object { Join-Path $_ $OutputsName }) | Where-Object {
+            $target = Get-DirectoryLinkTarget $_
+            $target -and -not (Test-PathUnder $target $InstallRoot)
+        })
+    if ($outside.Count -eq 0) { return }
+
+    # <old root>\<version>, or <old root>\DiffusionNexus-data\outputs.
+    $link    = $outside[0]
+    $leadsTo = Get-DirectoryLinkTarget $link
+    $oldRoot = [System.IO.Path]::GetDirectoryName($leadsTo.TrimEnd('\'))
+    if ($link -ne $linkPath) { $oldRoot = [System.IO.Path]::GetDirectoryName($oldRoot) }
+    if (-not $oldRoot) { $oldRoot = $leadsTo }
+
+    # One version from another root, and the Start Menu opens one that belongs here.
+    $current = Get-DirectoryLinkTarget $linkPath
+    $folder  = Split-Path -Parent $link
+    if ($outside.Count -eq 1 -and $link -ne $linkPath -and $current -and -not (Test-SamePath $current $folder)) {
+        Fail "The version folder $folder was moved or copied here by hand: $link leads to $leadsTo." @(
+            "Nothing was built and nothing was changed. The other versions here are in order.",
+            "Move that folder back to $oldRoot, or to any place outside $InstallRoot, then run the build again."
+        )
+    }
+
+    $here     = [System.IO.Path]::Combine((Get-DataDir $InstallRoot), $OutputsName)
+    $there    = [System.IO.Path]::Combine((Get-DataDir $oldRoot), $OutputsName)
+    $alive    = Test-Path -LiteralPath $leadsTo
+    $oldThere = $alive -or (Test-Path -LiteralPath (Get-DataDir $oldRoot)) -or @(Get-VersionFolder $oldRoot).Count -gt 0
+    $source   = if ($alive) { $oldRoot } else { $InstallRoot }
+    $dataDir  = Get-DataDir $source
+    $shared   = Test-Path -LiteralPath ([System.IO.Path]::Combine($dataDir, $MappingsName)) -PathType Leaf
+    $mappings = @(Get-DistinctMappings $InstallRoot, $oldRoot)
+    $choose   = $mappings.Count -gt 1 -or ($mappings.Count -eq 1 -and -not $shared)
+
+    $hints  = @("Nothing was built and nothing was changed. A build here would split your images and mappings between two places.")
+    $unseen = @()
+    if ($oldThere) { $unseen += @(Get-UnsharedOutputs $here $there) }
+    if (-not $alive) { $unseen += @(Get-UnsharedOutputs $there $here) }
+    if ($unseen.Count -gt 0) {
+        $hints += "Not all of your images are in both folders:"
+        $hints += $unseen
+        $hints += "Whichever way you take, copy the missing ones to $AppName-data\$OutputsName of the folder you go on with, and keep both folders until you have."
+    }
+    if ($choose) {
+        $hints += "These custom mappings of LoRA sort are not the same. The newest are the ones saved last:"
+        $hints += @(Format-MappingsList $mappings)
+    }
+
+    if ($oldThere) { $hints += "$oldRoot is still there. To go on with it, set the stable folder back to it:" }
+    else           { $hints += "To go on as before, move this folder back to $oldRoot and set the stable folder to it:" }
+    $hints += @(
+        "  in CodeSwitchX under Settings > Yard, or with",
+        "  [Environment]::SetEnvironmentVariable('$InstallRootVariable', '$($oldRoot.Replace("'", "''"))', 'User')"
+    )
+    if ($oldThere -and $choose) { $hints += "  If it does not have the newest mappings, copy them to $([System.IO.Path]::Combine((Get-CurrentLinkPath $oldRoot), $MappingsName))." }
+
+    $hints += @(
+        "Or start in a new place and take your images and mappings along:",
+        "  1. Set the stable folder to an empty folder, in the same way.",
+        "  2. Copy $dataDir into it."
+    )
+    $step = 3
+    if ($choose) {
+        $hints += "  $step. Copy the newest mappings to $AppName-data\$MappingsName in the new folder."
+        $step++
+    }
+    elseif ($shared) {
+        $lastUsed = Join-Path $source ([System.IO.Path]::GetFileName("$(Get-DirectoryLinkTarget (Get-CurrentLinkPath $source))".TrimEnd('\')))
+        if ((Test-OurInstall $lastUsed) -and -not (Test-Path -LiteralPath (Join-Path $lastUsed $MappingsName))) {
+            $hints += "  $step. Delete $MappingsName from that copy if you deleted your custom mappings: $lastUsed has none."
+            $step++
+        }
+    }
+    $hints += "  $step. Run the build again."
+    Fail "The stable folder $InstallRoot was moved or copied by hand: $link leads to $leadsTo." $hints
+}
+
+# A copy of the stable folder can turn an outputs link into a folder: the images saved through it stay in
+# that version. The version the Start Menu opens, and the one this build would call installed, are refused.
+function Assert-OutputsLinked {
+    param([string]$InstallRoot, [string]$InstallDir, [string]$DataDir)
+    foreach ($folder in @((Get-DirectoryLinkTarget (Get-CurrentLinkPath $InstallRoot)), $InstallDir) | Where-Object { $_ }) {
+        $outputs = Join-Path $folder $OutputsName
+        if (-not (Test-StableInstalled $folder) -or -not (Test-Path -LiteralPath $outputs) -or (Get-DirectoryLinkTarget $outputs)) { continue }
+        $count = @(Get-ChildItem -LiteralPath $outputs -Recurse -File -Force -ErrorAction SilentlyContinue).Count
+        $hints = if ($count -gt 0) {
+            @("It holds $count file(s). A copy of the stable folder turns the link into a folder, and images saved since may be only there.",
+            "Move what is not yet in $(Join-Path $DataDir $OutputsName) there, delete the folder, then run the build again.")
+        }
+        else { @("It holds no files. Delete it, then run the build again.") }
+        Fail "$outputs is a folder, not the link to your shared images." (@("Nothing was built and nothing was changed.") + $hints)
+    }
+}
+
+# Older versions whose outputs is a folder with files in it. Said at the end: they stay where they are.
+function Write-RealOutputs {
+    param([string]$InstallRoot, [string]$DataDir)
+    foreach ($folder in @(Get-VersionFolder $InstallRoot)) {
+        $outputs = Join-Path $folder $OutputsName
+        if ((Get-DirectoryLinkTarget $outputs) -or -not (Test-DirectoryHasContent $outputs)) { continue }
+        Write-Warn "$outputs is a folder with files in it, not a link to your shared images"
+        Write-Note "move what is not yet in $(Join-Path $DataDir $OutputsName) there before you delete that version"
+    }
+}
+
+# What opens an installed version right now, for the refusal below. Only what was looked up is said.
+function Get-OpensHint {
+    param([string]$InstallDir, [string]$Version)
+    $linkPath = Get-CurrentLinkPath (Split-Path -Parent $InstallDir)
+    $leadsTo  = Get-DirectoryLinkTarget $linkPath
+    if ($leadsTo -and (Test-SamePath $leadsTo $InstallDir)) { "$linkPath opens it." }
+    elseif ($leadsTo) {
+        "$linkPath opens $leadsTo, not this version, and was left that way."
+        "To open $Version again, delete that link (the link only) and run the build again."
+    }
+    $opened = Get-ShortcutTarget
+    if (-not $opened) { "There is no Start Menu entry. A build without -NoShortcut writes it." }
+    elseif (-not (Test-ShortcutOpens $linkPath)) { "The Start Menu entry opens $opened. A build without -NoShortcut changes that." }
+}
+
 # A stable build never republishes over a version folder that was made current. The number comes
 # from the commit count, so the same number means the same develop commit was built before - and
-# its folder may be the one the Start Menu opens, perhaps with DiffusionNexus running from it. Both
-# signs are asked, the marker and the link itself, so a run that died between moving the link and
-# marking the folder is still caught. A folder that never became current - an interrupted publish,
-# a link that could not be made - is neither, so build.ps1 still cleans that one; unless somebody
+# its folder may be the one the Start Menu opens, perhaps with DiffusionNexus running from it.
+# A folder that never became current - an interrupted publish,
+# a link that could not be made - is not installed, so build.ps1 still cleans that one; unless somebody
 # started DiffusionNexus from it by hand, in which case the clean would stop at the locked exe with
 # half the folder gone.
 function Assert-StableTargetFree {
     param([string]$InstallDir, [string]$Version)
-    if ((Test-InstallComplete $InstallDir) -or (Test-InstallCurrent $InstallDir)) {
+    if (Test-StableInstalled $InstallDir) {
         $marker = Read-InstallMarker $InstallDir
         $built  = if ($marker -and $marker.commit) { " (commit $($marker.commit))" } else { '' }
         Fail "$Version is already published in $InstallDir$built." @(
-            "A finished stable folder is never republished over - it may be the version the Start Menu opens right now.",
-            "The number comes from the commits on $ReleaseBranch, so $ReleaseBranch has not moved since that build.",
-            "Nothing was touched. Merge something new into $ReleaseBranch, then:  git pull; .\Scripts\build.ps1",
-            "To try uncommitted or branch work, use a folder of your own:  .\Scripts\build.ps1 -InstallDir 'E:\Builds\$AppName-test'"
+            @("A finished stable folder is never republished over. Nothing was touched.") +
+            @(Get-OpensHint $InstallDir $Version) +
+            @("The number comes from the commits on $ReleaseBranch, so $ReleaseBranch has not moved since that build.",
+            "Merge something new into it, then:  git pull; .\Scripts\build.cmd",
+            "To try uncommitted or branch work, use a folder of your own:  .\Scripts\build.cmd -InstallDir $(Format-PathArgument $OneOffExample)")
         )
     }
     $running = @(Get-AppProcess $InstallDir)
@@ -433,21 +862,122 @@ function Write-PayloadReport {
 
 function Get-VersionedInstallDir {
     param([string]$InstallRoot, [string]$Version)
-    return Join-Path $InstallRoot "$AppName-$Version"
+    return [System.IO.Path]::Combine($InstallRoot, "$AppName-$Version")
 }
 
 # The fixed path the Start Menu shortcut and any taskbar pin target: E:\StableVersion\DiffusionNexus,
 # a junction build.ps1 points at the newest versioned folder, so a pin made months ago keeps opening
-# the current build.
+# the current build. [System.IO.Path]::Combine here and wherever a root is joined: Join-Path fails on
+# a drive this PC does not have, and a one-off build has to work without the stable root's drive.
 function Get-CurrentLinkPath {
     param([string]$InstallRoot = $DefaultInstallRoot)
-    return Join-Path (Resolve-FullPath $InstallRoot) $AppName
+    return [System.IO.Path]::Combine((Resolve-FullPath $InstallRoot), $AppName)
 }
 
-# The folder beside the versions that holds the user's outputs and mappings.xml for all of them.
+# The folder beside the versions that holds the user's outputs and mappings.xml for all of them. It is
+# the root's own: with another stable root, the data of the builds before stays where it was, and
+# Get-LeftBehindData finds it.
 function Get-DataDir {
     param([string]$InstallRoot = $DefaultInstallRoot)
-    return Join-Path (Resolve-FullPath $InstallRoot) "$AppName-data"
+    return [System.IO.Path]::Combine((Resolve-FullPath $InstallRoot), "$AppName-data")
+}
+
+# The stable root of the version the Start Menu entry opens (<root>\DiffusionNexus\DiffusionNexus.UI.exe),
+# or $null.
+function Get-OpenedRoot {
+    $opened = Get-ShortcutTarget
+    if (-not $opened) { return $null }
+    $folder = [System.IO.Path]::GetDirectoryName($opened)
+    if ($folder) { return [System.IO.Path]::GetDirectoryName($folder) }
+    return $null
+}
+
+# The stable roots this PC used before, as far as anything tells: the built-in one, and the one the
+# Start Menu entry still opens. Only those that are there and are not $InstallRoot itself.
+function Get-EarlierRoot {
+    param([string]$InstallRoot)
+    $found = @()
+    $roots = @($BuiltInInstallRoot, (Get-OpenedRoot))
+    foreach ($root in $roots) {
+        if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+        if (@(@($InstallRoot) + $found | Where-Object { Test-SamePath $_ $root }).Count -eq 0) { $found += $root }
+    }
+    return $found
+}
+
+# What an earlier stable root has of the user's and this one has not, so that a build can say where it
+# is. Nothing is copied or moved: that is the user's to decide. Each is the path, or $null for nothing:
+# Mappings is the file the builds there used last (the current version's own, as in Set-MappingsLink),
+# when the new version has none. Outputs is the folder with the images, while the new one is empty.
+# -Always is for the root the Start Menu opened until now, whose data the user worked with last: both are
+# named also when this root has its own, except mappings that are the same. OwnMappings says which it is.
+function Get-LeftBehindData {
+    param([string]$EarlierRoot, [string]$InstallDir, [string]$DataDir, [switch]$Always)
+    $earlierData = Get-DataDir $EarlierRoot
+    $earlierLink = Get-CurrentLinkPath $EarlierRoot
+    $target      = Get-DirectoryLinkTarget $earlierLink
+    $asked       = if ($target -and (Test-Path -LiteralPath $target -PathType Container)) { $earlierLink } else { $earlierData }
+    $mappings    = [System.IO.Path]::Combine($asked, $MappingsName)
+    $outputs     = [System.IO.Path]::Combine($earlierData, $OutputsName)
+    $own         = [System.IO.Path]::Combine($InstallDir, $MappingsName)
+    $noMappings  = -not (Test-Path -LiteralPath $own)
+    $noOutputs   = -not (Test-DirectoryHasContent ([System.IO.Path]::Combine($DataDir, $OutputsName)))
+    $nameIt      = (Test-Path -LiteralPath $mappings -PathType Leaf) -and ($noMappings -or ($Always -and -not (Test-SameContent $mappings $own)))
+    return [pscustomobject]@{
+        Root        = $EarlierRoot
+        Mappings    = $(if ($nameIt) { $mappings })
+        OwnMappings = -not $noMappings
+        Outputs     = $(if (($noOutputs -or $Always) -and (Test-DirectoryHasContent $outputs)) { $outputs })
+    }
+}
+
+# Get-LeftBehindData for every earlier root. Asked before the Start Menu entry is written: the entry is
+# what tells which root was used until now.
+function Get-LeftBehind {
+    param([string]$InstallRoot, [string]$InstallDir, [string]$DataDir)
+    $openedRoot = Get-OpenedRoot
+    foreach ($root in @(Get-EarlierRoot $InstallRoot)) {
+        Get-LeftBehindData $root $InstallDir $DataDir -Always:([bool]$openedRoot -and (Test-SamePath $openedRoot $root))
+    }
+}
+
+# Said at the end, where it is read. Nothing is copied: which data is the right one is the user's to say.
+function Write-LeftBehind {
+    param($LeftBehind, [string]$StartDir)
+    foreach ($left in $LeftBehind) {
+        $here = Join-Path $StartDir $MappingsName
+        if ($left.Mappings -and $left.OwnMappings) {
+            Write-Warn "the builds in $($left.Root) have other custom mappings of LoRA sort than this version: $($left.Mappings)"
+            Write-Note "this version keeps its own. To use those instead, close DiffusionNexus and copy that file over $here"
+        }
+        elseif ($left.Mappings) {
+            Write-Warn "this version has none of LoRA sort's custom mappings. Those of your earlier builds are still in $($left.Mappings)"
+            Write-Note "to take them along, close DiffusionNexus and copy that file to $here - the next build shares it from there"
+        }
+        if ($left.Outputs) {
+            Write-Warn "the images Diffusion Canvas saved with your earlier builds stay in $($left.Outputs)"
+            Write-Note "read 'When the stable folder changes' in Scripts\README.md before you move them or delete the earlier versions"
+        }
+    }
+}
+
+# What every DiffusionNexus that still runs from one of our folders means for the version just made current.
+# For a repair the list has to be made before the links are: afterwards the path of an app that was started
+# through the link leads to this version, whatever it runs.
+function Write-RunningApps {
+    param($Running, [string]$InstallDir, [string]$Version)
+    foreach ($proc in $Running) {
+        if (Test-StartedThroughLink $proc.ExecutablePath -LeadsTo $InstallDir) {
+            Write-Warn ("DiffusionNexus (PID $($proc.ProcessId)) was started through $([System.IO.Path]::GetDirectoryName($proc.ExecutablePath)), which now leads to $Version. " +
+                "It keeps the old version in memory but loads files it opens later - video, workflows, dictionaries - from the new folder. Restart it soon.")
+        }
+        elseif ("$((Read-InstallMarker ([System.IO.Path]::GetDirectoryName($proc.ExecutablePath))).version)" -eq $Version) {
+            Write-Warn "DiffusionNexus is still running from $($proc.ExecutablePath) (PID $($proc.ProcessId)) - the same version, with the images and mappings of that folder"
+        }
+        else {
+            Write-Warn "DiffusionNexus is still running from $($proc.ExecutablePath) (PID $($proc.ProcessId)) - the old version; restart it for $Version"
+        }
+    }
 }
 
 # Points the fixed path at the folder just published: creates the junction, or retargets the one an
@@ -478,7 +1008,7 @@ function Set-CurrentLink {
     catch {
         $reason = $_.Exception.Message
         if (-not $existingTarget) {
-            $state = "There was no current link before, and there is none now."
+            $state = "There is no current link now."
         }
         else {
             try {
@@ -491,7 +1021,8 @@ function Set-CurrentLink {
         }
         Fail "Could not point $linkPath at $targetPath - $reason" @(
             $state,
-            "$targetPath is published but not current; the next run of this commit rebuilds it.",
+            $(if (Test-InstallComplete $targetPath) { "$targetPath is installed; the next run of this commit puts the link back." }
+              else { "$targetPath is published but not current; the next run of this commit rebuilds it." }),
             "If something holds $linkPath or $targetPath (a virus scanner, an Explorer window inside one), close it, then run the build again."
         )
     }
@@ -518,7 +1049,67 @@ function Set-OutputsLink {
         if (Test-SamePath $existing $target) { return }
         Remove-DirectoryLink $linkPath
     }
-    New-Item -ItemType Junction -Path $linkPath -Target $target | Out-Null
+    try { New-Item -ItemType Junction -Path $linkPath -Target $target | Out-Null }
+    catch {
+        Fail "Could not make the link $linkPath to $target - $($_.Exception.Message)" @(
+            "Without it, images would be saved in the version folder itself. Do not start DiffusionNexus from there before a run succeeds.",
+            "If something holds $InstallDir (a virus scanner, an Explorer window inside it), close it, then run the build again."
+        )
+    }
+}
+
+function Test-SameContent {
+    param([string]$Path, [string]$Other)
+    return [Convert]::ToBase64String([IO.File]::ReadAllBytes($Path)) -ceq [Convert]::ToBase64String([IO.File]::ReadAllBytes($Other))
+}
+
+# Makes the content of one version's mappings.xml the shared one. Written into the existing file, not
+# copied over it, so every hard link to it sees the change.
+function Write-SharedMappings {
+    param([string]$Source, [string]$DataDir)
+    New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $DataDir $MappingsName), [IO.File]::ReadAllBytes($Source))
+}
+
+# Asked before a stable folder is cleaned, so that the files the app is known to keep beside its exe do not
+# go with it: the images, mappings.xml and a portable database. Anything else in the folder goes. It can be a
+# folder the app ran from: a version whose exe was deleted, by hand or by a virus scanner, or one that
+# never became current and was started all the same. As this script leaves them, outputs is a link and
+# mappings.xml a second name of the shared file, and neither is lost with the folder. A real outputs
+# folder with something in it stops the build, and so does a database. A mappings.xml of the folder's own
+# becomes the shared one when this is the version the Start Menu opens, as in Set-MappingsLink; else it
+# stops the build too. With -AskOnly nothing is written: the same question before the build and the tests,
+# so that a refusal does not cost minutes.
+function Protect-UserData {
+    param([string]$InstallDir, [string]$DataDir, [switch]$AskOnly)
+    $database = Get-ChildItem -LiteralPath $InstallDir -Filter "$DatabaseName*" -File -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($database) {
+        Fail "$($database.FullName) is a database DiffusionNexus keeps beside its exe." @(
+            "This build has to clean $InstallDir first, and your models and settings may be in that file. Nothing in it was touched.",
+            "Move every file named $DatabaseName* out of that folder, then run the build again.",
+            "DiffusionNexus uses a database beside its exe instead of the one in %LocalAppData%\DiffusionNexus\Data. To go on with yours, put it beside the new exe afterwards."
+        )
+    }
+    $outputs = Join-Path $InstallDir $OutputsName
+    if ((Test-DirectoryHasContent $outputs) -and -not (Get-DirectoryLinkTarget $outputs)) {
+        Fail "$outputs is a real folder with files in it, not a link to your shared outputs." @(
+            "This build has to clean $InstallDir first, and these may be images Diffusion Canvas saved. Nothing in it was touched.",
+            "Move them into $(Join-Path $DataDir $OutputsName), then run the build again."
+        )
+    }
+
+    $own    = Join-Path $InstallDir $MappingsName
+    $shared = Join-Path $DataDir $MappingsName
+    if (-not (Test-Path -LiteralPath $own -PathType Leaf)) { return }
+    if ((Test-Path -LiteralPath $shared) -and (Test-SameContent $own $shared)) { return }
+    if (Test-InstallCurrent $InstallDir) {
+        if (-not $AskOnly) { Write-SharedMappings $own $DataDir }
+        return
+    }
+    Fail "$own is not the one your versions share." @(
+        "This build has to clean $InstallDir first, and the file may hold mappings you saved there. Nothing in it was touched.",
+        "Move it out of that folder, then run the build again."
+    )
 }
 
 # mappings.xml is a file, and a file link needs admin rights, so it is shared through a hard link:
@@ -531,7 +1122,7 @@ function Set-OutputsLink {
 # Returns what happened.
 function Set-MappingsLink {
     param([string]$InstallDir, [string]$DataDir, [string]$PreviousDir, [switch]$CopyOnly)
-    $shared = Join-Path $DataDir $MappingsName
+    $shared = [System.IO.Path]::Combine($DataDir, $MappingsName)
     $own    = Join-Path $InstallDir $MappingsName
     $asked  = $PreviousDir -and (Test-Path -LiteralPath $PreviousDir -PathType Container)
     $before = if ($asked) { Join-Path $PreviousDir $MappingsName } else { $shared }
@@ -542,11 +1133,7 @@ function Set-MappingsLink {
         Copy-Item -LiteralPath $before -Destination $own
         return 'one-off copy'
     }
-    if (-not (Test-SamePath $before $shared)) {
-        New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
-        # Written into the existing file, not copied over it, so every hard link to it sees the change.
-        [IO.File]::WriteAllBytes($shared, [IO.File]::ReadAllBytes($before))
-    }
+    if (-not (Test-SamePath $before $shared)) { Write-SharedMappings $before $DataDir }
 
     if (Test-Path -LiteralPath $own) {
         if (Test-SamePath $own $shared) { return 'linked' }
@@ -695,7 +1282,7 @@ function Get-OneOffVersion {
 # stamp only claims what is known.
 function Test-WorkingTreeDirty {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $false }
-    $changes = @(Invoke-Git @('status', '--porcelain') -Quiet)
+    $changes = @(Invoke-Git @('status', '--porcelain', '--untracked-files=normal') -Quiet)
     return ($LASTEXITCODE -eq 0) -and ($changes.Count -gt 0)
 }
 
@@ -716,7 +1303,7 @@ function Assert-ReleaseReady {
             "Stable builds are only made from $ReleaseBranch, so the stable folder only ever holds merged code.",
             "Merge the branch through its PR, then:  git checkout $ReleaseBranch; git pull",
             "To try this branch's build, give it a folder of its own outside $($DefaultInstallRoot):",
-            "  .\Scripts\build.ps1 -InstallDir 'E:\Builds\$AppName-test'"
+            "  .\Scripts\build.cmd -InstallDir $(Format-PathArgument $OneOffExample)"
         )
     }
 
@@ -724,8 +1311,9 @@ function Assert-ReleaseReady {
     # not, so a new file that was never added would go into a build stamped with a commit that
     # does not contain it. bin\ and obj\ are ignored, so they never show up here.
     # The exit code decides, not the output: a git that fails here prints nothing to stdout, and
-    # nothing reads as "no changes".
-    $dirty = @(Invoke-Git @('status', '--porcelain') -Quiet)
+    # nothing reads as "no changes". The switch is given because git's own setting can hide untracked
+    # files.
+    $dirty = @(Invoke-Git @('status', '--porcelain', '--untracked-files=normal') -Quiet)
     if ($LASTEXITCODE -ne 0) {
         Fail "git status failed (exit code $LASTEXITCODE), so the working tree could not be checked." @(
             "Run git status yourself to see why - a damaged index or a safe.directory refusal are the usual causes."

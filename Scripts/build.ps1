@@ -11,7 +11,8 @@
 
     The version is the Major.Minor.Build the next release will get (see Releases in
     Scripts\README.md) plus the number of commits on develop. It is stamped for this build only: nothing is committed or pushed, so the repo is
-    exactly as it was afterwards. Building the same develop commit twice is refused.
+    exactly as it was afterwards. Building the same develop commit twice is refused; when its current link
+    or its Start Menu entry is missing or wrong, that is put right and nothing is built.
 
     Tests come before the publish on purpose: a build you are about to use is the worst place to
     discover a red suite. A failed build or test run leaves the stable root as it was.
@@ -26,6 +27,11 @@
     The database and settings live in %LocalAppData%\DiffusionNexus, so every version shares them.
     The two things the app keeps next to its exe are shared through E:\StableVersion\DiffusionNexus-data:
     the Diffusion Canvas outputs folder (a junction) and LoRA sort's mappings.xml (a hard link).
+
+    E:\StableVersion is the default. A PC without that drive names another folder in the user
+    environment variable STABLE_VERSION_ROOT, which CodeSwitchX sets under Settings > Yard. Builds made
+    before that, and the data folder beside them, stay where they are. The script never copies or
+    deletes that data. It says where it is and what the new version does not have yet.
 
     The published folder is the same self-contained single-file build publish.ps1 makes for a
     release. Unlike publish.ps1 it does not regenerate the third-party notices (CI checks on every
@@ -52,11 +58,11 @@
     Leave the Start Menu shortcut as it is. A one-off -InstallDir build never writes it.
 
 .EXAMPLE
-    .\Scripts\build.ps1
+    .\Scripts\build.cmd
     The next stable version: build, test, publish, link, make current.
 
 .EXAMPLE
-    .\Scripts\build.ps1 -InstallDir E:\Builds\DiffusionNexus-test -SkipTests
+    .\Scripts\build.cmd -InstallDir C:\Builds\DiffusionNexus-test -SkipTests
     Try this branch's build without touching the stable versions or the Start Menu.
 #>
 [CmdletBinding()]
@@ -69,14 +75,27 @@ param(
 
 . (Join-Path $PSScriptRoot '_common.ps1')
 
-# Fixed, not a parameter. A stable build repoints the Start Menu wherever it goes, so a root of your
-# own would be a full release somewhere unexpected; -InstallDir is the way to build somewhere else.
+# Two ways in: no -InstallDir means the next stable version, with everything that entails; an
+# -InstallDir is a one-off build that leaves the stable versions and the Start Menu alone. Which one
+# is asked of the call, not of the value: an empty variable after -InstallDir looks like no -InstallDir
+# at all, and made the real stable build where a test build was wanted.
+$stable = -not $PSBoundParameters.ContainsKey('InstallDir')
+if (-not $stable -and -not $InstallDir.Trim()) {
+    Fail "-InstallDir is empty." @("Give it a folder, or leave it out for the next stable version. Nothing was built.")
+}
+# Through build.cmd, a backslash before the closing quote makes the quote part of the path, and every switch
+# behind it as well.
+if ($InstallDir -match '"') {
+    Fail "-InstallDir holds a quote: $InstallDir" @("Leave out the backslash at the end of the folder. Nothing was built.")
+}
+
+# One root for this PC, not a parameter. A stable build repoints the Start Menu wherever it goes, so a
+# root of your own would be a full release somewhere unexpected; -InstallDir is the way to build
+# somewhere else.
+Assert-StableRootSetting
 $InstallRoot = Resolve-FullPath $DefaultInstallRoot
 $DataDir     = Get-DataDir $InstallRoot
 
-# Two ways in: no -InstallDir means the next stable version, with everything that entails; an
-# -InstallDir is a one-off build that leaves the stable versions and the Start Menu alone.
-$stable = -not $InstallDir
 # Without its trailing backslash (a drive root keeps it): Windows PowerShell 5.1 passes a path with a
 # space to dotnet as "E:\My Builds\x\", and that backslash escapes the closing quote.
 if (-not $stable) {
@@ -96,7 +115,12 @@ Write-Step "Checking prerequisites"
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
     Fail "The .NET SDK is not on your PATH." @("Install the .NET 10 SDK from https://dotnet.microsoft.com/download")
 }
-Write-Ok ".NET SDK $(dotnet --version)"
+$sdk = Invoke-Dotnet @('--version')
+if ($LASTEXITCODE -ne 0) {
+    $sdk | Out-Host   # the SDKs it found
+    Fail "dotnet --version failed (see dotnet's message above)." @("Install the .NET 10 SDK from https://dotnet.microsoft.com/download")
+}
+Write-Ok ".NET SDK $sdk"
 
 if (-not (Test-Path -LiteralPath $UiProject)) {
     Fail "Cannot find $UiProject." @("Run this script from a clone of the DiffusionNexus repo.")
@@ -108,14 +132,39 @@ if ($stable) {
     # Branch, clean tree and origin are checked before a single file is built, so a wrong branch
     # costs seconds, not a build and a test run.
     Assert-ReleaseReady
+    Assert-InstallRootUsable $InstallRoot
     $version = Get-StableVersion -Current (Get-ReleaseVersion).Version -CommitCount (Get-CommitCount)
     $InstallDir = Get-VersionedInstallDir -InstallRoot $InstallRoot -Version $version
+    Assert-RootInPlace $InstallRoot
+    Assert-OutputsLinked $InstallRoot $InstallDir $DataDir
+    $hadLink = Test-Path -LiteralPath (Get-CurrentLinkPath $InstallRoot)
+    if (Test-StableInstalled $InstallDir) {
+        $leftBehind = @(Get-LeftBehind $InstallRoot $InstallDir $DataDir)
+        $running    = @(@($InstallRoot) + @(Get-EarlierRoot $InstallRoot) | ForEach-Object { Get-AppProcess -AnyVersion -InstallRoot $_ } |
+            Where-Object { -not (Test-PathUnder $_.ExecutablePath $InstallDir) })
+        if (Repair-StableInstall $InstallRoot $InstallDir $DataDir -NoShortcut:$NoShortcut) {
+            $startDir = Get-CurrentLinkPath $InstallRoot
+            Write-Ok "$version was already installed, so nothing was built"
+            Write-Host ""
+            Write-RunningApps $running $InstallDir $version
+            Write-LeftBehind $leftBehind $startDir
+            Write-RealOutputs $InstallRoot $DataDir
+            exit $(if ($NoShortcut -or (Test-ShortcutOpens $startDir)) { 0 } else { 1 })
+        }
+    }
     Assert-StableTargetFree -InstallDir $InstallDir -Version $version
     Write-Ok "version $version"
     Write-Note "install  $InstallDir"
     if ($Clean) { Write-Warn "-Clean has nothing to do here: a versioned folder always starts empty" }
 }
 else {
+    $top = [System.IO.Path]::GetPathRoot($InstallDir)
+    if (-not (Test-Path -LiteralPath $top)) {
+        Fail "This PC cannot open $top, so nothing can be built into $InstallDir." @(
+            "Give the test build a folder on a drive that is there, for example:",
+            "  .\Scripts\build.cmd -InstallDir $(Format-PathArgument $OneOffExample)"
+        )
+    }
     # The next release's number, as the stable build has; the props floor only without git, which
     # has no tags to count from.
     $commit = Get-HeadCommit
@@ -135,12 +184,14 @@ if (Test-PathUnder $InstallDir $RepoRoot) {
 }
 
 # The stable root is for versioned builds from develop only. A hand-picked folder in there would be
-# a "stable version" that skipped every check above.
-if (-not $stable -and (Test-PathUnder $InstallDir $InstallRoot -OrEqual)) {
-    Fail "-InstallDir must be outside the stable root ($InstallRoot)." @(
-        "That folder holds the stable versions, which only build.ps1 without -InstallDir makes, from $ReleaseBranch.",
+# a "stable version" that skipped every check above. That holds for the root this PC uses, and for the
+# built-in one, where older versions and their data may still be.
+$closedRoot = @($InstallRoot, $BuiltInInstallRoot) | Where-Object { -not $stable -and (Test-PathUnder $InstallDir $_ -OrEqual) } | Select-Object -First 1
+if ($closedRoot) {
+    Fail "-InstallDir must be outside the stable root ($closedRoot)." @(
+        "That folder holds the stable versions, which only a build without -InstallDir makes, from $ReleaseBranch.",
         "Put a one-off build somewhere else, for example:",
-        "  .\Scripts\build.ps1 -InstallDir 'E:\Builds\$AppName-test'"
+        "  .\Scripts\build.cmd -InstallDir $(Format-PathArgument $OneOffExample)"
     )
 }
 
@@ -153,7 +204,7 @@ if ((Test-DirectoryHasContent $InstallDir) -and -not (Test-OurInstall $InstallDi
     Fail "$InstallDir already holds files that are not $what." @(
         "Not one of them was touched.",
         "Move that folder out of the way (delete it by hand if it is an old test build), or give the build a folder of its own:",
-        "  .\Scripts\build.ps1 -InstallDir 'E:\Builds\$AppName-test'"
+        "  .\Scripts\build.cmd -InstallDir $(Format-PathArgument $OneOffExample)"
     )
 }
 
@@ -169,9 +220,20 @@ if (-not $stable) {
     }
 }
 
+# Asked here for what stops the build, and once more before the folder is cleaned.
+if ($stable) { Protect-UserData -InstallDir $InstallDir -DataDir $DataDir -AskOnly }
+
 # The version the Start Menu opens right now, asked before anything moves: its mappings.xml is the
-# one the new build carries on with.
-$previousDir = Get-DirectoryLinkTarget (Get-CurrentLinkPath $InstallRoot)
+# one the new build carries on with. When it is this very version and is built again here, its folder is
+# about to be made anew, so it is asked now: an install that lost its exe and has no mappings.xml is a
+# user who deleted the mappings, and nothing is carried over. A folder that is gone tells nothing, so the
+# shared file is.
+$previousDir   = Get-DirectoryLinkTarget (Get-CurrentLinkPath $InstallRoot)
+$carryMappings = $true
+if ($previousDir -and (Test-SamePath $previousDir $InstallDir)) {
+    $previousDir   = $null
+    $carryMappings = -not (Test-OurInstall $InstallDir) -or (Test-Path -LiteralPath (Join-Path $InstallDir $MappingsName))
+}
 
 $buildFailedHints = @("Scroll up for the first error.")
 if ($stable) { $buildFailedHints += "The stable root is as it was; the current version is unchanged." }
@@ -179,7 +241,7 @@ if ($stable) { $buildFailedHints += "The stable root is as it was; the current v
 # script's marker is on it, so the next run can clean it.
 $publishFailedHints = @("Scroll up for the first error.")
 if ($stable) { $publishFailedHints += "The current version is unchanged. $InstallDir holds a part of this build; the next run of this commit cleans it." }
-else         { $publishFailedHints += "$InstallDir holds a part of this build; run the build again with -Clean." }
+else         { $publishFailedHints += "$InstallDir holds a part of this build; run the build again:  .\Scripts\build.cmd -InstallDir $(Format-PathArgument $InstallDir) -Clean" }
 
 # --- build and test ----------------------------------------------------------------------
 # PowerShell unwraps a one-element array from an `if`, and splatting a plain string with @ hands
@@ -191,7 +253,7 @@ $versionArgs = @("-p:Version=$version")
 if (-not $stable) { $versionArgs += @("-p:AssemblyVersion=$current", "-p:FileVersion=$current") }
 
 Write-Step "Building (Release)"
-dotnet build $Solution --configuration Release --nologo -v minimal @versionArgs
+Invoke-Dotnet (@('build', $Solution, '--configuration', 'Release', '--nologo', '-v', 'minimal') + $versionArgs)
 if ($LASTEXITCODE -ne 0) {
     Fail "The build failed (exit code $LASTEXITCODE)." $buildFailedHints
 }
@@ -201,7 +263,7 @@ if ($SkipTests) {
 }
 else {
     Write-Step "Running tests"
-    dotnet test $Solution --configuration Release --no-build --nologo -v minimal
+    Invoke-Dotnet @('test', $Solution, '--configuration', 'Release', '--no-build', '--nologo', '-v', 'minimal')
     if ($LASTEXITCODE -ne 0) {
         Fail "The test run failed (exit code $LASTEXITCODE)." @(
             @("Nothing was published.") + @($buildFailedHints | Select-Object -Skip 1)
@@ -211,7 +273,24 @@ else {
 
 # --- clean -------------------------------------------------------------------------------
 # A versioned folder always starts empty. It can only exist from an earlier run of this exact
-# commit that failed after claiming it, before the folder became current.
+# commit that failed after claiming it, before the folder became current, or from a version whose exe
+# is gone.
+if ($stable) {
+    Protect-UserData -InstallDir $InstallDir -DataDir $DataDir
+    try {
+        if (Remove-DeadCurrentLink $InstallDir) {
+            Write-Warn "$version was the current version and is gone: until this build is done, the Start Menu entry opens nothing"
+            $publishFailedHints = @("Scroll up for the first error.",
+                "The Start Menu entry opens nothing until a build succeeds: $version was the current version and had been deleted.",
+                "$InstallDir holds a part of this build; the next run of this commit cleans it.")
+        }
+    }
+    catch {
+        Fail "Could not remove the link $(Get-CurrentLinkPath $InstallRoot), which points at a version that is gone - $($_.Exception.Message)" @(
+            "Delete that link by hand (the link only), then run the build again."
+        )
+    }
+}
 if (($stable -or $Clean) -and (Test-DirectoryHasContent $InstallDir)) {
     Write-Step "Cleaning $InstallDir"
 
@@ -247,9 +326,10 @@ Write-InstallMarker -InstallDir $InstallDir -Version $version
 # The switches publish.ps1 uses for a release, so the stable build is the exe users get. The LGPL
 # assemblies and LibVLC stay beside the exe (DiffusionNexus.UI.csproj), not inside it.
 Write-Step "Publishing (self-contained single file)"
-dotnet publish $UiProject --configuration Release --runtime win-x64 --self-contained true --output $InstallDir --nologo -v minimal `
-    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true `
-    -p:DebugType=None -p:DebugSymbols=false @versionArgs
+Invoke-Dotnet (@('publish', $UiProject, '--configuration', 'Release', '--runtime', 'win-x64', '--self-contained', 'true',
+        '--output', $InstallDir, '--nologo', '-v', 'minimal',
+        '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:EnableCompressionInSingleFile=true',
+        '-p:DebugType=None', '-p:DebugSymbols=false') + $versionArgs)
 if ($LASTEXITCODE -ne 0) {
     Fail "The publish failed (exit code $LASTEXITCODE)." $publishFailedHints
 }
@@ -290,12 +370,15 @@ else {
     # and clean up the stable images. A one-off keeps its images in its own folder.
     Write-Note "$OutputsName stays in this folder: a one-off build never touches the stable images (-Clean deletes them with the rest)"
 }
-switch (Set-MappingsLink -InstallDir $InstallDir -DataDir $DataDir -PreviousDir $previousDir -CopyOnly:(-not $stable)) {
+switch ($(if ($carryMappings) { Set-MappingsLink -InstallDir $InstallDir -DataDir $DataDir -PreviousDir $previousDir -CopyOnly:(-not $stable) } else { 'none' })) {
     'linked'   { Write-Ok "$MappingsName shared with $(Join-Path $DataDir $MappingsName)" }
     'one-off copy' { Write-Ok "$MappingsName copied from the stable version - changes in this one-off build stay here" }
     'copied'   { Write-Warn "$MappingsName copied, not shared: $InstallDir is on another drive than $DataDir, so a change there stays there" }
     'own copy' { Write-Warn "$InstallDir already has a $MappingsName of its own - left as it is, not shared" }
-    default    { Write-Note "no $MappingsName in the current version - nothing to carry over" }
+    default {
+        if ($stable -and -not $hadLink) { Write-Note "no $MappingsName in $DataDir yet - nothing to carry over" }
+        else { Write-Note "no $MappingsName in the current version - nothing to carry over" }
+    }
 }
 
 # --- make it the current version ------------------------------------------------------------
@@ -304,7 +387,13 @@ switch (Set-MappingsLink -InstallDir $InstallDir -DataDir $DataDir -PreviousDir 
 # machine having to change.
 $shortcutDir = $InstallDir
 $running = @()
+$leftBehind = @()
+$inStartMenu = $false
 if ($stable) {
+    # Asked before the Start Menu entry is written: the entry tells where this PC's builds went before.
+    $earlierRoots = @(Get-EarlierRoot $InstallRoot)
+    $leftBehind = @(Get-LeftBehind $InstallRoot $InstallDir $DataDir)
+
     Write-Step "Making $version the current version"
     if (Set-CurrentLink -InstallRoot $InstallRoot -Target $InstallDir) {
         $shortcutDir = Get-CurrentLinkPath $InstallRoot
@@ -323,15 +412,12 @@ if ($stable) {
             Write-Warn "the existing Start Menu shortcut still opens the previous build"
         }
     }
-    else {
-        $linkPath = Write-StartMenuShortcut $shortcutDir
-        Write-Ok "Start Menu shortcut at $linkPath"
-        Write-Note "right-click it in the Start Menu and choose 'Pin to taskbar'"
-    }
+    else { $inStartMenu = Set-StartMenuShortcut $shortcutDir }
 
     # Older version folders keep their outputs link: one started by hand for a rollback still saves
     # its images into the shared folder. Deleting such a folder deletes the link, not the images.
-    $running = @(Get-AppProcess -AnyVersion -InstallRoot $InstallRoot)
+    # An earlier stable root is asked too: after the folder was changed, the app may still run from there.
+    $running = @(@($InstallRoot) + $earlierRoots | ForEach-Object { Get-AppProcess -AnyVersion -InstallRoot $_ })
 }
 
 # --- done ----------------------------------------------------------------------------------
@@ -339,16 +425,19 @@ $exePath = Join-Path $shortcutDir $AppExeName
 Write-Host ""
 if ($stable) { Write-Host "  Build complete - DiffusionNexus $version" -ForegroundColor Green }
 else         { Write-Host "  Build complete - DiffusionNexus $version (one-off)" -ForegroundColor Green }
-foreach ($proc in $running) {
-    if (Test-StartedThroughLink $proc.ExecutablePath -LeadsTo $InstallDir) {
-        Write-Warn ("DiffusionNexus (PID $($proc.ProcessId)) was started through $([System.IO.Path]::GetDirectoryName($proc.ExecutablePath)), which now leads to $version. " +
-            "It keeps the old version in memory but loads files it opens later - video, workflows, dictionaries - from the new folder. Restart it soon.")
+Write-RunningApps $running $InstallDir $version
+Write-LeftBehind $leftBehind $shortcutDir
+if ($stable) {
+    # Without a current link nothing told which version was used last, so the shared file was taken.
+    $others = @(if (-not $hadLink) { Get-OtherMappings $InstallRoot $DataDir })
+    if ($others.Count -gt 0) {
+        Write-Warn "there was no current version to ask for LoRA sort's custom mappings, and these are not the ones $version has:"
+        Format-MappingsList $others | ForEach-Object { Write-Note $_ }
+        Write-Note "to use one of them, close DiffusionNexus and copy it to $(Join-Path $shortcutDir $MappingsName)"
     }
-    else {
-        Write-Warn "DiffusionNexus is still running from $($proc.ExecutablePath) (PID $($proc.ProcessId)) - the old version; restart it for $version"
-    }
+    Write-RealOutputs $InstallRoot $DataDir
 }
-if ($stable -and -not $NoShortcut) { Write-Host "  Start it from the Start Menu (Diffusion Nexus), or: " -NoNewline }
-else                               { Write-Host "  Start it: " -NoNewline }
+if ($inStartMenu) { Write-Host "  Start it from the Start Menu (Diffusion Nexus), or: " -NoNewline }
+else              { Write-Host "  Start it: " -NoNewline }
 Write-Host $exePath -ForegroundColor White
 Write-Host ""

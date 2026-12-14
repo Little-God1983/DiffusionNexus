@@ -314,7 +314,8 @@ public sealed class BuildScriptHelperTests : BuildScriptTestBase
         var marker = complete ? "-Complete" : "";
 
         var result = Pwsh.RunCommon(
-            $"Write-InstallMarker '{folder}' '0.11.0.9' {marker}; Assert-StableTargetFree '{folder}' '0.11.0.9'");
+            $"Write-InstallMarker '{folder}' '0.11.0.9' {marker}; Set-Content '{Path.Combine(folder, ExeName)}' 'x'; " +
+            $"Assert-StableTargetFree '{folder}' '0.11.0.9'");
 
         result.ExitCode.Should().Be(expectedExitCode, result.Output);
         if (complete)
@@ -332,7 +333,7 @@ public sealed class BuildScriptHelperTests : BuildScriptTestBase
         var folder = Path.Combine(temp.Path, "DiffusionNexus-0.11.0.9");
 
         var result = Pwsh.RunCommon(
-            $"Write-InstallMarker '{folder}' '0.11.0.9'; " +
+            $"Write-InstallMarker '{folder}' '0.11.0.9'; Set-Content '{Path.Combine(folder, ExeName)}' 'x'; " +
             $"New-Item -ItemType Junction -Path '{Path.Combine(temp.Path, "DiffusionNexus")}' -Target '{folder}' | Out-Null; " +
             $"Assert-StableTargetFree '{folder}' '0.11.0.9'");
 
@@ -353,6 +354,7 @@ public sealed class BuildScriptHelperTests : BuildScriptTestBase
         File.WriteAllText(
             Path.Combine(folder, MarkerName),
             $$"""{ "app": "DiffusionNexus", "version": "0.11.0.9", "complete": {{completeJson}} }""");
+        File.WriteAllText(Path.Combine(folder, ExeName), "x");
 
         var result = Pwsh.RunCommon($"Assert-StableTargetFree '{folder}' '0.11.0.9'");
 
@@ -467,7 +469,7 @@ public sealed class BuildScriptHelperTests : BuildScriptTestBase
         var result = Pwsh.RunCommon($"Set-CurrentLink '{root}' '{Path.Combine(root, "no|such|folder")}'");
 
         result.ExitCode.Should().Be(1, result.Output);
-        result.Output.Should().Contain("There was no current link before");
+        result.Output.Should().Contain("There is no current link now");
         result.Output.Should().NotContain("is gone");
         result.Output.Should().NotContain("Start Menu");
     }
@@ -618,6 +620,123 @@ public sealed class BuildScriptHelperTests : BuildScriptTestBase
         result.Output.Trim().Split(',').Should().Contain("InstallDir").And.NotContain("InstallRoot");
     }
 
+    [Fact]
+    public void AProcessCopyOfTheVariable_IsNotTheSetting()
+    {
+        // A terminal that was open before the folder was changed or taken away still has the old one. The
+        // build would go there, and CodeSwitchX's Yard look elsewhere.
+        var name = "DNX_TEST_" + Guid.NewGuid().ToString("N");
+
+        var result = Pwsh.RunCommon($"$env:{name} = 'D:\\Old'; Get-StableRoot '{name}' 'E:\\Default'");
+
+        Lines(result.Output).Should().Equal(@"E:\Default");
+    }
+
+    [Theory]
+    [InlineData("DiffusionNexus")]
+    [InlineData("DiffusionNexus-707")]
+    public void ACloneUnderTheStableRoot_IsNotTheStableBuild(string name)
+    {
+        // With a root such as D:\Repos a clone of this repo takes the current link's place, or a worktree has
+        // a version folder's name. A build running from there is not "the old version" to restart.
+        using var temp = new TempFolder();
+        var clone = Directory.CreateDirectory(Path.Combine(temp.Path, name)).FullName;
+        File.Copy(Path.Combine(Environment.SystemDirectory, "ping.exe"), Path.Combine(clone, ExeName));
+        using var app = StartStandIn(Path.Combine(clone, ExeName));
+        try
+        {
+            var result = Pwsh.RunCommon(
+                $"(Get-AppProcess '{clone}').ProcessId; 'by folder'; (Get-AppProcess -AnyVersion -InstallRoot '{temp.Path}').ProcessId; 'by root'");
+
+            Lines(result.Output).Should().Equal(app.Id.ToString(), "by folder", "by root");
+        }
+        finally
+        {
+            app.Kill();
+            app.WaitForExit();
+        }
+    }
+
+    [Fact]
+    public void AVersionFolder_IsKnownByItsMarker_AlsoWhenTheRootIsAWholeDrive()
+    {
+        // A drive root keeps its backslash, and "D:" is not "D:\": without care no version in it is found. Only
+        // the marker is stood in for there, as a test writes nothing into a drive root.
+        using var temp = new TempFolder();
+        var folder = Path.Combine(temp.Path, "DiffusionNexus-0.11.0.9");
+        var drive = Path.GetPathRoot(temp.Path)!;
+
+        var result = Pwsh.RunCommon(
+            $"Write-InstallMarker '{folder}' '0.11.0.9'; " +
+            $"Test-VersionedInstallPath '{Path.Combine(folder, ExeName)}' '{temp.Path}'; " +
+            $"Test-VersionedInstallPath '{Path.Combine(folder, "bin", ExeName)}' '{temp.Path}'; " +
+            "function Test-OurInstall { $true }; " +
+            $"Test-VersionedInstallPath '{Path.Combine(drive, "DiffusionNexus-0.11.0.9", ExeName)}' '{drive}'");
+
+        Lines(result.Output).Should().Equal("True", "False", "True");
+    }
+
+    [Fact]
+    public void TheStartMenuEntry_TellsWhereTheLastBuildWent()
+    {
+        // The real shortcut functions, on a file of this test's own.
+        using var temp = new TempFolder();
+        var folder = Directory.CreateDirectory(Path.Combine(temp.Path, "root", "DiffusionNexus")).FullName;
+        File.WriteAllText(Path.Combine(folder, ExeName), "x");
+
+        var result = Pwsh.RunCommon(
+            $"function Get-ShortcutPath {{ '{Path.Combine(temp.Path, "entry.lnk")}' }}; " +
+            $"\"none: $(Get-ShortcutTarget)\"; Write-StartMenuShortcut '{folder}' | Out-Null; Get-ShortcutTarget");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        Lines(result.Output).Should().Equal("none:", Path.Combine(folder, ExeName));
+    }
+
+    [Fact]
+    public void AStartMenuEntry_IsRightOnlyThroughTheCurrentLink()
+    {
+        // The version folder itself opens the same exe, until the next build. The root may be spelled another way.
+        using var temp = new TempFolder();
+        var root = Directory.CreateDirectory(Path.Combine(temp.Path, "root")).FullName;
+        var folder = Directory.CreateDirectory(Path.Combine(root, "DiffusionNexus-0.11.0.9")).FullName;
+        File.WriteAllText(Path.Combine(folder, ExeName), "x");
+        var link = Path.Combine(root, "DiffusionNexus");
+        var alias = Path.Combine(temp.Path, "alias");
+
+        var result = Pwsh.RunCommon(
+            $"New-Item -ItemType Junction -Path '{link}' -Target '{folder}' | Out-Null; New-Item -ItemType Junction -Path '{alias}' -Target '{root}' | Out-Null; " +
+            $"function Get-ShortcutPath {{ '{Path.Combine(temp.Path, "entry.lnk")}' }}; Test-ShortcutOpens '{link}'; " +
+            $"foreach ($dir in '{link}', '{Path.Combine(alias, "DiffusionNexus")}', '{folder}', '{temp.Path}') {{ Write-StartMenuShortcut $dir | Out-Null; Test-ShortcutOpens '{link}' }}");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        Lines(result.Output).Should().Equal("False", "True", "True", "False", "False");
+    }
+
+    [Theory]
+    [InlineData("pwsh")]
+    [InlineData("powershell")]
+    public void TheEarlierRoots_AreTheBuiltInOneAndTheOneTheStartMenuOpens(string shell)
+    {
+        // Each once, only when it is there, and never the root the build goes to. build.cmd falls back to
+        // Windows PowerShell 5.1.
+        using var temp = new TempFolder();
+        var builtIn = Directory.CreateDirectory(Path.Combine(temp.Path, "built-in")).FullName;
+        var now = Directory.CreateDirectory(Path.Combine(temp.Path, "now")).FullName;
+        var before = Directory.CreateDirectory(Path.Combine(temp.Path, "before")).FullName;
+
+        var result = Pwsh.RunCommon(
+            $"$BuiltInInstallRoot = '{builtIn}'; $opened = ''; function Get-ShortcutTarget {{ $script:opened }}; " +
+            $"Get-EarlierRoot '{now}'; '-'; " +
+            $"$script:opened = '{Path.Combine(before, "DiffusionNexus", ExeName)}'; Get-EarlierRoot '{now}'; '-'; " +
+            $"$script:opened = '{Path.Combine(builtIn, "DiffusionNexus", ExeName)}'; Get-EarlierRoot '{now}'; '-'; " +
+            $"$script:opened = '{Path.Combine(now, "DiffusionNexus", ExeName)}'; Get-EarlierRoot '{builtIn}'; '-'; " +
+            $"$BuiltInInstallRoot = '{Path.Combine(temp.Path, "gone")}'; Get-EarlierRoot '{now}'",
+            shell);
+
+        result.ExitCode.Should().Be(0, result.Output);
+        Lines(result.Output).Should().Equal(builtIn, "-", builtIn, before, "-", builtIn, "-", now, "-");
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -715,6 +834,1080 @@ public sealed class BuildScriptRunTests : BuildScriptTestBase
         File.Exists(Path.Combine(folder, ExeName)).Should().BeTrue();
         repo.Calls.Count(call => call.StartsWith("dotnet build")).Should().Be(1);
     }
+
+    [Fact]
+    public void AfterTheStableRootWasChangedAndChangedBack_TheStartMenuEntryIsPutRight_WithoutANewCommit()
+    {
+        // The version in the first root is installed, so the build was refused while the entry went on opening the
+        // other root. And the data the user worked with last is in that other root, also when this one has its own.
+        using var repo = new FakeRepo();
+        repo.Build().ExitCode.Should().Be(0);
+        File.WriteAllText(Path.Combine(repo.CurrentLink, "mappings.xml"), "<first />");
+        File.WriteAllText(Path.Combine(repo.DataDir, "outputs", "canvas-0001.png"), "an image");
+        var elsewhere = Directory.CreateDirectory(Path.Combine(repo.Outside, "stable [x] here")).FullName;
+        repo.Build(before: repo.SavedRoot(elsewhere)).ExitCode.Should().Be(0);
+        var otherLink = Path.Combine(elsewhere, "DiffusionNexus");
+        File.WriteAllText(Path.Combine(otherLink, "mappings.xml"), "<second />");
+        File.WriteAllText(Path.Combine(otherLink, "outputs", "canvas-0002.png"), "an image");
+        repo.ForgetCalls();
+
+        var back = repo.Build(before: $"$env:FAKE_RUNNING_FROM = '{Path.Combine(otherLink, ExeName)}'");
+        var again = repo.Build();
+
+        back.ExitCode.Should().Be(0, back.Output);
+        back.Output.Should().Contain("the Start Menu entry opened " + Path.Combine(otherLink, ExeName));
+        back.Output.Should().Contain("already installed, so nothing was built");
+        repo.ShortcutTarget.Should().Be(Path.Combine(repo.CurrentLink, ExeName));
+        back.Output.Should().Contain("other custom mappings of LoRA sort than this version: " + Path.Combine(otherLink, "mappings.xml"));
+        back.Output.Should().Contain("stay in " + Path.Combine(elsewhere, "DiffusionNexus-data", "outputs"));
+        back.Output.Should().Contain("is still running from " + Path.Combine(otherLink, ExeName));
+        File.ReadAllText(Path.Combine(repo.CurrentLink, "mappings.xml")).Should().Be("<first />");
+
+        again.ExitCode.Should().Be(1);
+        again.Output.Should().Contain("already published").And.Contain($"{repo.CurrentLink} opens it.");
+        again.Output.Should().NotContain("Start Menu entry").And.NotContain("earlier builds");
+        repo.Calls.Should().NotContain(call => call.StartsWith("dotnet "));
+    }
+
+    [Theory]
+    [InlineData("101")]
+    [InlineData("102")]
+    public void AStableRootMovedByHand_IsRefused_AndMovedBackEverythingIsThere(string commitCount)
+    {
+        // A junction keeps the path it was made with. Put right here, only some of the links would follow, and the
+        // images and the mappings were split between two places. With a new commit and without one.
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        var moved = Path.Combine(repo.Outside, "moved");
+        Directory.Move(repo.Root, moved);
+        repo.ForgetCalls();
+        var before = State(moved);
+
+        var refused = repo.Build(before: $"{repo.SavedRoot(moved)}; $env:FAKE_COMMIT_COUNT = '{commitCount}'");
+
+        refused.ExitCode.Should().Be(1);
+        refused.Output.Should().Contain("was moved or copied by hand").And.Contain($"move this folder back to {repo.Root}");
+        refused.Output.Should().Contain("Nothing was built and nothing was changed").And.NotContain("already published");
+        repo.Calls.Should().NotContain(call => call.StartsWith("dotnet build") || call.StartsWith("shortcut"));
+        State(moved).Should().Equal(before);
+
+        Directory.Move(moved, repo.Root);
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '102'").ExitCode.Should().Be(0);
+        File.ReadAllText(Path.Combine(repo.CurrentLink, "mappings.xml")).Should().Be("<newest />");
+        File.Exists(Path.Combine(repo.CurrentLink, "outputs", "canvas-0001.png")).Should().BeTrue();
+    }
+
+    [Fact]
+    public void TheNewPlaceAfterAMovedRoot_HasTheImagesAndTheNewestMappings()
+    {
+        // The other way out of the refusal, followed step by step.
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        var moved = Path.Combine(repo.Outside, "moved");
+        Directory.Move(repo.Root, moved);
+        var empty = Directory.CreateDirectory(Path.Combine(repo.Outside, "empty")).FullName;
+
+        var refused = repo.Build(before: $"{repo.SavedRoot(moved)}; $env:FAKE_COMMIT_COUNT = '102'");
+
+        var lines = Lines(refused.Output);
+        lines.Should().Contain($"2. Copy {Path.Combine(moved, "DiffusionNexus-data")} into it.");
+        // Newest first, and the shared ones are in the list too, so that an old leftover is not taken over them.
+        var files = lines.Where(line => line.EndsWith("mappings.xml")).Select(line => line[(line.IndexOf("  ", StringComparison.Ordinal) + 2)..]).ToArray();
+        files.Select(File.ReadAllText).Should().Equal("<newest />", "<older />");
+        Directory.Move(Path.Combine(moved, "DiffusionNexus-data"), Path.Combine(empty, "DiffusionNexus-data"));
+        File.Copy(files[0], Path.Combine(empty, "DiffusionNexus-data", "mappings.xml"), overwrite: true);
+
+        var result = repo.Build(before: $"{repo.SavedRoot(empty)}; $env:FAKE_COMMIT_COUNT = '102'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        File.ReadAllText(Path.Combine(empty, "DiffusionNexus", "mappings.xml")).Should().Be("<newest />");
+        File.Exists(Path.Combine(empty, "DiffusionNexus", "outputs", "canvas-0001.png")).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("101", false, "pwsh")]
+    [InlineData("101", true, "powershell")]
+    [InlineData("102", false, "powershell")]
+    [InlineData("102", true, "pwsh")]
+    public void AMovedRootWithABuildAtTheOldPlaceSince_LosesNothingWhicheverWayIsTaken(string commitCount, bool inANewPlace, string shell)
+    {
+        // The setting was not changed after the move, so a build started anew at the old place. With the same commit
+        // the links of the moved folder lead somewhere again, and the nearly empty old place was taken for the original.
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        var movedOutputs = Directory.CreateDirectory(Path.Combine(repo.DataDir, "outputs", "2026")).Parent!.FullName;
+        File.WriteAllText(Path.Combine(movedOutputs, "2026", "canvas-0002.png"), "an image");
+        File.WriteAllText(Path.Combine(movedOutputs, ".favorites.json"), "[ \"canvas-0001.png\" ]");
+        var moved = Path.Combine(repo.Outside, "moved");
+        Directory.Move(repo.Root, moved);
+        movedOutputs = Path.Combine(moved, "DiffusionNexus-data", "outputs");
+        repo.Build(before: $"$env:FAKE_COMMIT_COUNT = '{commitCount}'").ExitCode.Should().Be(0);
+        var oldOutputs = Path.Combine(repo.DataDir, "outputs");
+        File.WriteAllText(Path.Combine(oldOutputs, "anew.png"), "an image");
+        File.WriteAllText(Path.Combine(oldOutputs, ".favorites.json"), "[]");
+
+        var refused = repo.Build(before: $"{repo.SavedRoot(moved)}; $env:FAKE_COMMIT_COUNT = '103'", shell: shell);
+
+        refused.ExitCode.Should().Be(1);
+        refused.Output.Should().Contain($"{repo.Root} is still there").And.NotContain("original");
+        var lines = Lines(refused.Output);
+        lines.Should().Contain($"2 file(s) of {movedOutputs} are not in {oldOutputs}.");
+        lines.Should().Contain($"1 file(s) of {movedOutputs} are in {oldOutputs} under the same name with another content. Do not copy those over.");
+        Array.FindIndex(lines, line => line.Contains("file(s) of")).Should().BeLessThan(Array.FindIndex(lines, line => line.Contains("is still there")));
+
+        // Followed as it says: the folder to go on with, the data folder it names, and the files that are not in it.
+        string root = repo.Root, outputs = oldOutputs;
+        if (inANewPlace)
+        {
+            var copied = lines.Single(line => line.StartsWith("2. Copy "))["2. Copy ".Length..^" into it.".Length];
+            root = Path.Combine(repo.Outside, "empty");
+            Directory.CreateDirectory(root);
+            Cmd.Run($"/c robocopy \"{copied}\" \"{Path.Combine(root, "DiffusionNexus-data")}\" /E /NJH /NJS").ExitCode.Should().BeLessThan(8);
+            outputs = Path.Combine(root, "DiffusionNexus-data", "outputs");
+        }
+
+        foreach (var line in lines.Where(line => line.Contains("file(s) of") && line.Contains("are not in")))
+        {
+            var from = line[(line.IndexOf(" of ", StringComparison.Ordinal) + 4)..line.IndexOf(" are not in ", StringComparison.Ordinal)];
+            Cmd.Run($"/c robocopy \"{from}\" \"{outputs}\" /E /XC /XN /XO /NJH /NJS").ExitCode.Should().BeLessThan(8);
+        }
+
+        var newest = lines.First(line => line.EndsWith("mappings.xml"));
+        File.Copy(
+            newest[(newest.IndexOf("  ", StringComparison.Ordinal) + 2)..],
+            Path.Combine(root, inANewPlace ? "DiffusionNexus-data" : "DiffusionNexus", "mappings.xml"),
+            overwrite: true);
+        var result = repo.Build(before: $"{repo.SavedRoot(root)}; $env:FAKE_COMMIT_COUNT = '103'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        var link = Path.Combine(root, "DiffusionNexus");
+        foreach (var image in new[] { "canvas-0001.png", @"2026\canvas-0002.png", "anew.png" })
+        {
+            File.Exists(Path.Combine(link, "outputs", image)).Should().BeTrue(image);
+        }
+
+        File.ReadAllText(Path.Combine(link, "mappings.xml")).Should().Be("<newest />");
+    }
+
+    [Fact]
+    public void AVersionFolderFromAnotherRoot_HasOnlyToBeTakenOutAgain()
+    {
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        var other = Path.Combine(repo.Outside, "other");
+        repo.Build(before: $"{repo.SavedRoot(other)}; $env:FAKE_COMMIT_COUNT = '99'").ExitCode.Should().Be(0);
+        var stranger = repo.VersionFolder("0.11.0.99");
+        Directory.Move(Path.Combine(other, "DiffusionNexus-0.11.0.99"), stranger);
+
+        var refused = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '102'");
+
+        refused.ExitCode.Should().Be(1);
+        refused.Output.Should().Contain($"The version folder {stranger} was moved or copied here by hand").And.Contain($"Move that folder back to {other}");
+        refused.Output.Should().NotContain("Set the stable folder");
+
+        Directory.Move(stranger, Path.Combine(other, "DiffusionNexus-0.11.0.99"));
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '102'").ExitCode.Should().Be(0);
+    }
+
+    [Fact]
+    public void AfterAMovedRoot_MappingsTheUserDeletedAreNotAdvisedBack()
+    {
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        File.Delete(Path.Combine(repo.CurrentLink, "mappings.xml"));
+        var moved = Path.Combine(repo.Outside, "moved");
+        Directory.Move(repo.Root, moved);
+
+        var result = repo.Build(before: repo.SavedRoot(moved));
+
+        result.Output.Should().Contain("Delete mappings.xml from that copy if you deleted your custom mappings");
+        result.Output.Should().NotContain("Copy the newest mappings");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ACopyWhoseLinksLeadToTheOriginal_IsRefused(bool withItsCurrentLink)
+    {
+        // robocopy /SJ keeps the links. The app started from the copy saved into the original, or the version folder
+        // alone did, with the current link deleted.
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        var copy = Path.Combine(repo.Outside, "copy");
+        Cmd.Run($"/c robocopy \"{repo.Root}\" \"{copy}\" /E /SJ /NJH /NJS").ExitCode.Should().BeLessThan(8);
+        File.WriteAllText(Path.Combine(repo.DataDir, "outputs", "later.png"), "an image");
+        if (!withItsCurrentLink)
+        {
+            Directory.Delete(Path.Combine(copy, "DiffusionNexus"));
+        }
+
+        var before = State(copy);
+        var result = repo.Build(before: $"{repo.SavedRoot(copy)}; $env:FAKE_COMMIT_COUNT = '101'");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain("was moved or copied by hand").And.Contain($"{repo.Root} is still there");
+        result.Output.Should().NotContain("Not all of your images", "both ways go on with the folder that has them all");
+        result.Output.Should().Contain($"2. Copy {repo.DataDir} into it.");
+        result.Output.Should().Contain($"'{repo.Root}', 'User')");
+        State(copy).Should().Equal(before);
+    }
+
+    [Fact]
+    public void ACurrentLinkThatAloneLeadsToAnotherRoot_IsRefused()
+    {
+        // The versions here are in order, but the Start Menu opens one of another root: its mappings are the ones the
+        // user has, and a build would take them along and leave its images.
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        var other = Directory.CreateDirectory(Path.Combine(repo.Outside, "other", "DiffusionNexus-0.11.0.101")).FullName;
+        Directory.Delete(repo.CurrentLink);
+        Pwsh.Run($"New-Item -ItemType Junction -Path '{repo.CurrentLink}' -Target '{other}' | Out-Null").ExitCode.Should().Be(0);
+
+        var result = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '102'");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain($"{repo.CurrentLink} leads to {other}");
+        repo.CurrentLinkTarget.Should().Be(other);
+    }
+
+    [Fact]
+    public void ACopyWhoseLinksBecameFolders_IsRefusedUntilItsImagesAreLookedAt()
+    {
+        // The Explorer and robocopy /E do this. "Already published" left the images in the version folder, for the
+        // user to delete with it.
+        using var repo = new FakeRepo();
+        ARootInUse(repo);
+        var copy = Path.Combine(repo.Outside, "copy");
+        Cmd.Run($"/c robocopy \"{repo.Root}\" \"{copy}\" /E /NJH /NJS").ExitCode.Should().BeLessThan(8);
+        var link = Path.Combine(copy, "DiffusionNexus");
+        var outputs = Path.Combine(copy, "DiffusionNexus-0.11.0.101", "outputs");
+        File.WriteAllText(Path.Combine(outputs, "canvas-0002.png"), "saved since");
+        var sameCommit = $"{repo.SavedRoot(copy)}; $env:FAKE_COMMIT_COUNT = '101'";
+
+        var folderForLink = repo.Build(before: sameCommit);
+        Directory.Delete(link, recursive: true);
+        var folderForOutputs = repo.Build(before: sameCommit);
+        File.Move(Path.Combine(outputs, "canvas-0002.png"), Path.Combine(copy, "DiffusionNexus-data", "outputs", "canvas-0002.png"));
+        File.Delete(Path.Combine(outputs, "canvas-0001.png"));
+        var emptyOutputs = repo.Build(before: sameCommit);
+        Directory.Delete(outputs);
+        var result = repo.Build(before: sameCommit);
+
+        folderForLink.ExitCode.Should().Be(1);
+        folderForLink.Output.Should().Contain("A copy of the stable folder turns that link into a folder").And.NotContain("clone");
+        folderForOutputs.ExitCode.Should().Be(1);
+        folderForOutputs.Output.Should().Contain($"{outputs} is a folder").And.Contain("It holds 2 file(s)").And.NotContain("already published");
+        emptyOutputs.Output.Should().Contain($"{outputs} is a folder").And.Contain("It holds no files. Delete it");
+        result.ExitCode.Should().Be(0, result.Output);
+        // Version 100 still has its folder: named, and left alone.
+        result.Output.Should().Contain(Path.Combine(copy, "DiffusionNexus-0.11.0.100", "outputs") + " is a folder with files in it");
+        File.Exists(Path.Combine(link, "outputs", "canvas-0002.png")).Should().BeTrue();
+        File.ReadAllText(Path.Combine(link, "mappings.xml")).Should().Be("<newest />");
+    }
+
+    [Fact]
+    public void AnOutputsFolderInTheVersionTheStartMenuOpens_StopsTheNextVersionToo()
+    {
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        var outputs = Path.Combine(repo.VersionFolder("0.11.0.100"), "outputs");
+        Directory.Delete(outputs);
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(outputs).FullName, "canvas-0001.png"), "an image");
+        repo.ForgetCalls();
+
+        var result = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain($"{outputs} is a folder").And.Contain("It holds 1 file(s)");
+        repo.Calls.Should().NotContain(call => call.StartsWith("dotnet build"));
+    }
+
+    [Fact]
+    public void AnOutputsFolderInAnOlderVersion_IsNamedAtTheEnd()
+    {
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'").ExitCode.Should().Be(0);
+        var outputs = Path.Combine(repo.VersionFolder("0.11.0.100"), "outputs");
+        Directory.Delete(outputs);
+        var image = Path.Combine(Directory.CreateDirectory(outputs).FullName, "canvas-0001.png");
+        File.WriteAllText(image, "an image");
+
+        var result = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '102'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        result.Output.Should().Contain($"{outputs} is a folder with files in it");
+        File.Exists(image).Should().BeTrue();
+    }
+
+    [Fact]
+    public void WithoutACurrentLink_MappingsThatAreNotTheSharedOnesAreNamed()
+    {
+        // Nothing tells which version was used last. The build said there was nothing to carry over.
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        var own = Path.Combine(repo.VersionFolder("0.11.0.100"), "mappings.xml");
+        File.WriteAllText(own, "<mine />");
+        Directory.Delete(repo.CurrentLink);
+
+        var result = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'");
+        var next = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '102'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        Lines(result.Output).Should().Contain(line => line.EndsWith("  " + own));
+        result.Output.Should().Contain($"copy it to {Path.Combine(repo.CurrentLink, "mappings.xml")}").And.NotContain("in the current version - nothing");
+        next.ExitCode.Should().Be(0, next.Output);
+        next.Output.Should().NotContain(own);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheOutputsLinkOfAnInstalledVersion_IsPutBack(bool itIsGone)
+    {
+        // The link itself deleted by hand, or the shared folder it leads to: the app cannot write through a dead link.
+        using var repo = new FakeRepo();
+        repo.Build().ExitCode.Should().Be(0);
+        var outputs = Path.Combine(repo.VersionFolder("0.11.0.2483"), "outputs");
+        Directory.Delete(itIsGone ? outputs : Path.Combine(repo.DataDir, "outputs"));
+
+        var result = repo.Build();
+
+        result.ExitCode.Should().Be(0, result.Output);
+        result.Output.Should().Contain($"{outputs} led nowhere and leads to");
+        new DirectoryInfo(outputs).LinkTarget.Should().Be(Path.Combine(repo.DataDir, "outputs"));
+        Directory.Exists(Path.Combine(repo.DataDir, "outputs")).Should().BeTrue();
+        repo.Calls.Count(call => call.StartsWith("dotnet build")).Should().Be(1);
+    }
+
+    [Fact]
+    public void ACurrentLinkToADeletedVersion_GivesWayToTheInstalledOne()
+    {
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'").ExitCode.Should().Be(0);
+        var old = repo.VersionFolder("0.11.0.100");
+        Directory.Delete(repo.CurrentLink);
+        Pwsh.Run($"New-Item -ItemType Junction -Path '{repo.CurrentLink}' -Target '{old}' | Out-Null").ExitCode.Should().Be(0);
+        FakeRepo.DeleteVersion(old);
+
+        var result = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        repo.CurrentLinkTarget.Should().Be(repo.VersionFolder("0.11.0.101"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ARepair_NamesAnAppOfThisRootThatRunsAnotherVersion(bool anotherVersion)
+    {
+        // Somebody went back to 100, runs it through the link, and then deletes the link to go on with 101. Once the
+        // link is made again, the path the app was started by leads to 101, whatever it runs.
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'").ExitCode.Should().Be(0);
+        Directory.Delete(repo.CurrentLink);
+        var exe = Path.Combine(anotherVersion ? repo.CurrentLink : repo.VersionFolder("0.11.0.101"), ExeName);
+
+        var result = repo.Build(before: $"$env:FAKE_COMMIT_COUNT = '101'; $env:FAKE_RUNNING_FROM = '{exe}'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        result.Output.Contains("was started through " + repo.CurrentLink).Should().Be(anotherVersion, result.Output);
+        result.Output.Should().NotContain("is still running from");
+    }
+
+    [Fact]
+    public void AnAppOfTheSameVersionInAnotherRoot_IsNotToldToRestart()
+    {
+        using var repo = new FakeRepo();
+        repo.Build().ExitCode.Should().Be(0);
+        var exe = Path.Combine(repo.CurrentLink, ExeName);
+
+        var result = repo.Build(before: $"{repo.SavedRoot(Path.Combine(repo.Outside, "stable here"))}; $env:FAKE_RUNNING_FROM = '{exe}'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        result.Output.Should().Contain($"still running from {exe} (PID 4242) - the same version").And.NotContain("restart it");
+    }
+
+    [Theory]
+    [InlineData(true, "puts the link back")]
+    [InlineData(false, "rebuilds it")]
+    public void ACurrentLinkThatCannotBeMade_SaysWhatTheNextRunDoes(bool installed, string nextRun)
+    {
+        using var temp = new TempFolder();
+        var folder = Path.Combine(temp.Path, "DiffusionNexus-0.11.0.9");
+
+        var result = Pwsh.RunCommon(
+            $"Write-InstallMarker '{folder}' '0.11.0.9' {(installed ? "-Complete" : "")}; function New-Item {{ throw 'the junction is refused' }}; " +
+            $"Set-CurrentLink '{temp.Path}' '{folder}'");
+
+        result.ExitCode.Should().Be(1, result.Output);
+        result.Output.Should().Contain("the next run of this commit " + nextRun);
+    }
+
+    [Fact]
+    public void AnOutputsLinkThatCannotBeMade_IsSaidInWords()
+    {
+        using var repo = new FakeRepo();
+        repo.Build().ExitCode.Should().Be(0);
+        Directory.Delete(Path.Combine(repo.VersionFolder("0.11.0.2483"), "outputs"));
+
+        var result = repo.Build(before: $"$env:FAKE_NO_JUNCTION_TO = '{Path.Combine(repo.DataDir, "outputs")}'");
+
+        result.ExitCode.Should().Be(1, result.Output);
+        result.Output.Should().Contain("Could not make the link").And.Contain("the junction is refused");
+    }
+
+    /// <summary>
+    /// Two versions and an image. The shared mappings are older than those of the current version, where the user deleted
+    /// all and made new ones: the file there is no longer the shared one.
+    /// </summary>
+    private static void ARootInUse(FakeRepo repo)
+    {
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        File.WriteAllText(Path.Combine(repo.CurrentLink, "mappings.xml"), "<older />");
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'").ExitCode.Should().Be(0);
+        var own = Path.Combine(repo.VersionFolder("0.11.0.101"), "mappings.xml");
+        File.Delete(own);
+        File.WriteAllText(own, "<newest />");
+        foreach (var older in new[] { repo.DataDir, repo.VersionFolder("0.11.0.100") })
+        {
+            File.SetLastWriteTimeUtc(Path.Combine(older, "mappings.xml"), DateTime.UtcNow.AddDays(-1));
+        }
+
+        File.WriteAllText(Path.Combine(repo.DataDir, "outputs", "canvas-0001.png"), "an image");
+    }
+
+    /// <summary>Everything in a folder, with where each link leads; a link is not followed.</summary>
+    private static string[] State(string folder) =>
+        [.. Directory.EnumerateFileSystemEntries(folder, "*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint })
+            .Concat(new DirectoryInfo(folder).EnumerateDirectories("*", SearchOption.TopDirectoryOnly).SelectMany(child => child.LinkTarget is null ? child.EnumerateDirectories() : [child])
+                .Where(child => child.LinkTarget is not null).Select(child => $"{child.FullName} -> {child.LinkTarget}"))
+            .Order(StringComparer.Ordinal)];
+
+    [Fact]
+    public void AMissingCurrentLink_IsPutBack_AndOneToAnotherVersionStays()
+    {
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'").ExitCode.Should().Be(0);
+        Directory.Delete(repo.CurrentLink);
+
+        var putBack = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'");
+
+        putBack.ExitCode.Should().Be(0, putBack.Output);
+        putBack.Output.Should().Contain($"{repo.CurrentLink} led nowhere and opens");
+        repo.CurrentLinkTarget.Should().Be(repo.VersionFolder("0.11.0.101"));
+
+        // Somebody went back to the old version.
+        Directory.Delete(repo.CurrentLink);
+        var old = repo.VersionFolder("0.11.0.100");
+        Pwsh.Run($"New-Item -ItemType Junction -Path '{repo.CurrentLink}' -Target '{old}' | Out-Null").ExitCode.Should().Be(0);
+
+        var left = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'");
+
+        left.ExitCode.Should().Be(1);
+        left.Output.Should().Contain($"{repo.CurrentLink} opens {old}, not this version");
+        repo.CurrentLinkTarget.Should().Be(old);
+    }
+
+    [Fact]
+    public void NoShortcut_LeavesAnEntryThatOpensAnotherRoot_AndTheRefusalSaysWhatItOpens()
+    {
+        using var repo = new FakeRepo();
+        repo.Build().ExitCode.Should().Be(0);
+        repo.ForgetCalls();
+
+        var result = repo.Build("-NoShortcut", before: @"$env:FAKE_SHORTCUT_TARGET = 'D:\Other\DiffusionNexus\DiffusionNexus.UI.exe'");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain(@"The Start Menu entry opens D:\Other\DiffusionNexus\DiffusionNexus.UI.exe");
+        repo.Calls.Should().NotContain(call => call.StartsWith("shortcut"));
+    }
+
+    [Fact]
+    public void AStartMenuEntryThatCannotBeWritten_IsAWarning_AndTheNextRunWritesIt()
+    {
+        // It ended the script with PowerShell's own error: the version was marked finished by then, so no later run
+        // wrote the entry, and where the earlier images are was never said.
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        File.WriteAllText(Path.Combine(repo.DataDir, "outputs", "canvas-0001.png"), "an image");
+        var elsewhere = Directory.CreateDirectory(Path.Combine(repo.Outside, "stable here")).FullName;
+        var saved = repo.SavedRoot(elsewhere);
+
+        var failed = repo.Build(before: $"{saved}; $env:FAKE_SHORTCUT_FAILS = '1'");
+        var failedAgain = repo.Build(before: $"{saved}; $env:FAKE_SHORTCUT_FAILS = '1'");
+        var written = repo.Build(before: saved);
+
+        failed.ExitCode.Should().Be(0, failed.Output);
+        failed.Output.Should().Contain("the Start Menu entry could not be written - the Start Menu is read-only");
+        failed.Output.Should().Contain("Build complete").And.Contain("stay in " + Path.Combine(repo.DataDir, "outputs"));
+        failed.Output.Should().NotContain("Start it from the Start Menu").And.Contain("Start it: ");
+        failedAgain.ExitCode.Should().Be(1, failedAgain.Output);
+        written.ExitCode.Should().Be(0, written.Output);
+        repo.ShortcutTarget.Should().Be(Path.Combine(elsewhere, "DiffusionNexus", ExeName));
+    }
+
+    [Theory]
+    [InlineData("DiffusionNexus")]
+    [InlineData("DiffusionNexus-0.11.0.2483")]
+    [InlineData(@"DiffusionNexus-0.11.0.2483\libvlc")]
+    [InlineData(@"DiffusionNexus\not there yet")]
+    public void AStableRootInAnInstalledVersion_IsRefused(string below)
+    {
+        // The next version would lie in that one and go with it, and so would the user's images beside it.
+        using var repo = new FakeRepo();
+        repo.Build().ExitCode.Should().Be(0);
+        Directory.CreateDirectory(Path.Combine(repo.CurrentLink, "libvlc"));
+        var before = Directory.GetFileSystemEntries(repo.CurrentLink).Length;
+        repo.ForgetCalls();
+
+        var result = repo.Build(before: repo.SavedRoot(Path.Combine(repo.Root, below)));
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain("which is in an installed version").And.Contain("Settings > Yard");
+        repo.Calls.Should().NotContain(call => call.StartsWith("dotnet "));
+        Directory.GetFileSystemEntries(repo.CurrentLink).Length.Should().Be(before);
+    }
+
+    [Fact]
+    public void AnInstallAboveAFolder_IsFoundOfEveryApp_AndThroughALink()
+    {
+        // The plain parent of the versions holds no marker, and that is the stable root everybody has.
+        using var temp = new TempFolder();
+        var install = Directory.CreateDirectory(Path.Combine(temp.Path, "root", "Other-1.0", "sub")).Parent!.FullName;
+        File.WriteAllText(Path.Combine(install, "other-install.json"), "{ \"installedAt\": \"2026-01-01\" }");
+        // Not a build's marker, only a name that ends like one. And a link that leads nowhere is no error.
+        File.WriteAllText(Path.Combine(temp.Path, "root", "npm-install.json"), "{ \"name\": \"tool\" }");
+        var dead = Path.Combine(temp.Path, "dead");
+        var alias = Path.Combine(temp.Path, "alias");
+
+        var result = Pwsh.RunCommon(
+            $"New-Item -ItemType Junction -Path '{alias}' -Target '{Path.Combine(install, "sub")}' | Out-Null; " +
+            $"\"[$(Get-InstallAbove '{Path.Combine(install, "sub", "deeper")}')]\"; " +
+            $"\"[$(Get-InstallAbove '{Path.Combine(alias, "deeper")}')]\"; " +
+            $"New-Item -ItemType Junction -Path '{Path.Combine(install, "out")}' -Target '{temp.Path}' | Out-Null; " +
+            $"\"[$(Get-InstallAbove '{Path.Combine(install, "out", "deeper")}')]\"; " +
+            $"\"[$(Get-InstallAbove '{Path.Combine(temp.Path, "root")}')]\"; " +
+            $"New-Item -ItemType Junction -Path '{dead}' -Target '{Directory.CreateDirectory(Path.Combine(temp.Path, "gone")).FullName}' | Out-Null; Remove-Item '{Path.Combine(temp.Path, "gone")}'; " +
+            $"\"[$(Get-InstallAbove '{Path.Combine(dead, "deeper")}')]\"");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        Lines(result.Output).Should().Equal($"[{install}]", $"[{install}]", $"[{install}]", "[]", "[]");
+    }
+
+    [Fact]
+    public void MappingsDeletedInACurrentVersionThatLostItsExe_StayDeleted()
+    {
+        // Its folder is still there and has none, so that is what the user left. The shared file has the old ones.
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        File.WriteAllText(Path.Combine(repo.VersionFolder("0.11.0.100"), "mappings.xml"), "<old />");
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'").ExitCode.Should().Be(0);
+        var folder = repo.VersionFolder("0.11.0.101");
+        File.Delete(Path.Combine(folder, "mappings.xml"));
+        File.Delete(Path.Combine(folder, ExeName));
+
+        var result = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        File.Exists(Path.Combine(folder, ExeName)).Should().BeTrue();
+        File.Exists(Path.Combine(folder, "mappings.xml")).Should().BeFalse();
+    }
+
+    [Fact]
+    public void APortableDatabaseInACurrentVersionWithoutItsExe_IsNotCleaned()
+    {
+        // The app uses a database beside its exe instead of the one in %LocalAppData%: the user's models and settings.
+        using var repo = new FakeRepo();
+        repo.Build().ExitCode.Should().Be(0);
+        var folder = repo.VersionFolder("0.11.0.2483");
+        var database = Path.Combine(folder, "Diffusion_Nexus-core.db");
+        File.WriteAllText(database, "the user's");
+        File.Delete(Path.Combine(folder, ExeName));
+        repo.ForgetCalls();
+
+        var result = repo.Build();
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain($"{database} is a database DiffusionNexus keeps beside its exe");
+        File.ReadAllText(database).Should().Be("the user's");
+        repo.CurrentLinkTarget.Should().Be(folder);
+        repo.Calls.Should().NotContain(call => call.StartsWith("dotnet build"));
+    }
+
+    [Fact]
+    public void WhatIsSavedWhileTheBuildRuns_IsNotCleanedEither()
+    {
+        // The build and the tests take minutes, and the half-built version may be started meanwhile.
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_PUBLISH_FAILS = '1'").ExitCode.Should().Be(1);
+        var database = Path.Combine(repo.VersionFolder("0.11.0.2483"), "Diffusion_Nexus-core.db");
+
+        var result = repo.Build(before: $"$env:FAKE_TEST_WRITES = '{database}'");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain("is a database DiffusionNexus keeps beside its exe");
+        File.Exists(database).Should().BeTrue();
+    }
+
+    [Fact]
+    public void Dotnet_RunsInTheRepo_AndOneThatCannotSayItsVersionStopsTheBuild()
+    {
+        // dotnet takes the SDK from the global.json of the folder it runs in, and one that fails printed an empty "[ok]".
+        using var repo = new FakeRepo();
+        repo.Build().ExitCode.Should().Be(0);
+        repo.Calls.Where(call => call.StartsWith("in ")).Distinct().Should().Equal("in " + repo.Repo);
+        repo.ForgetCalls();
+
+        var result = repo.Build(before: "$env:FAKE_SDK_MISSING = '1'; $env:FAKE_COMMIT_COUNT = '1'");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain("dotnet --version failed").And.NotContain("[ok] .NET SDK");
+        result.Output.Should().Contain("9.0.100 [C:\\dotnet\\sdk]", "what dotnet says is shown");
+        repo.Calls.Should().NotContain(call => call.StartsWith("dotnet "));
+    }
+
+    [Fact]
+    public void AFolderWithASpaceAnApostropheAndBrackets_GetsThroughBuildCmd()
+    {
+        // build.cmd is what the messages name: a fresh Windows refuses a .ps1 that is typed into PowerShell.
+        using var repo = new FakeRepo();
+        var folder = Path.Combine(repo.Outside, "it's a [test] folder");
+
+        var result = repo.BuildThroughCmd($"-InstallDir \"{folder}\"");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        File.Exists(Path.Combine(folder, ExeName)).Should().BeTrue();
+        FakeRepo.IsMarkedComplete(folder).Should().BeTrue();
+        repo.Calls.Should().Contain("output " + folder);
+    }
+
+    [Fact]
+    public void AFolderWhoseClosingQuoteWasSwallowed_IsRefused()
+    {
+        // "C:\a b\" typed in a Command Prompt, or 'C:\a b\' in Windows PowerShell: the quote and the next switches
+        // become part of the path.
+        using var repo = new FakeRepo();
+
+        var result = repo.BuildThroughCmd($"-InstallDir \"{repo.Outside}\\a b\\\" -SkipTests");
+
+        result.ExitCode.Should().Be(1, result.Output);
+        result.Output.Should().Contain("-InstallDir holds a quote").And.Contain("Leave out the backslash");
+        repo.Calls.Should().BeEmpty();
+        Directory.GetFileSystemEntries(repo.Outside).Should().BeEmpty();
+    }
+
+    [Fact]
+    public void TheCommandsOutOfTheMessages_RunAsTheyArePrinted()
+    {
+        // One names an example folder, one the folder of the build that failed. They are pasted into PowerShell, and
+        // into a Command Prompt, which does not take single quotes off.
+        using var repo = new FakeRepo();
+        var folder = Path.Combine(repo.Outside, "it's a test");
+        var quoted = folder.Replace("'", "''");
+
+        var refused = repo.Build(before: $"$env:FAKE_BRANCH = 'feature/x'; $env:FAKE_EXAMPLE = '{quoted}'");
+        var command = Lines(refused.Output).Single(line => line.StartsWith(@".\Scripts\build.cmd -InstallDir"));
+        var failed = repo.Paste(command, before: "$env:FAKE_PUBLISH_FAILS = '1'");
+        var clean = Lines(failed.Output).Single(line => line.EndsWith(" -Clean")).Split(":  ")[1];
+        var result = repo.Paste(clean);
+        var fromCmd = Cmd.Run($"/s /c \"cd /d \"{repo.Repo}\" && {clean}\"", ("DIFFUSIONNEXUS_BUILD_PAUSE", "never"));
+
+        command.Should().Be($".\\Scripts\\build.cmd -InstallDir \"{folder}\"");
+        result.ExitCode.Should().Be(0, result.Output);
+        FakeRepo.IsMarkedComplete(folder).Should().BeTrue();
+        fromCmd.ExitCode.Should().Be(0, fromCmd.Output);
+        Directory.GetFileSystemEntries(repo.Outside).Should().Equal(folder);
+    }
+
+    [Theory]
+    [InlineData(@"C:\a b\", "\"C:\\a b\"")]
+    [InlineData(@"C:\", @"C:\")]
+    [InlineData(@"C:\it's", "\"C:\\it's\"")]
+    [InlineData(@"C:\it's $new", "'C:\\it''s $new'")]
+    public void AFolderInAMessage_IsQuotedSoThatItCanBeTyped(string folder, string typed)
+    {
+        var result = Pwsh.RunCommon($"Format-PathArgument '{folder.Replace("'", "''")}'");
+
+        Lines(result.Output).Should().Equal(typed);
+    }
+
+    [Fact]
+    public void NoMessageAsksForAPs1ToBeTyped()
+    {
+        foreach (var script in new[] { "_common.ps1", "build.ps1", "README.md" })
+        {
+            File.ReadAllText(Path.Combine(Pwsh.ScriptsFolder, script)).Should().NotMatchRegex(@"(?m)\.\\Scripts\\build\.ps1(?! -Full)", script);
+        }
+    }
+
+    [Fact]
+    public void AVersionWhoseFolderWasDeletedByHand_IsBuiltAgain_WithTheMappingsTheVersionsShare()
+    {
+        // The link outlives the folder it names. It made the version look installed, so until develop got a new
+        // commit every build was refused while the Start Menu entry opened nothing. And the version to carry the
+        // mappings on from is the one built here: asked after the publish, it is there and has none.
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        File.WriteAllText(Path.Combine(repo.VersionFolder("0.11.0.100"), "mappings.xml"), "<kept />");
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'").ExitCode.Should().Be(0);
+        var folder = repo.VersionFolder("0.11.0.101");
+        var image = Path.Combine(repo.DataDir, "outputs", "canvas-0001.png");
+        File.WriteAllText(image, "an image");
+        FakeRepo.DeleteVersion(folder);
+
+        var result = repo.Build(before: "$env:FAKE_COMMIT_COUNT = '101'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        File.Exists(Path.Combine(folder, ExeName)).Should().BeTrue();
+        FakeRepo.IsMarkedComplete(folder).Should().BeTrue();
+        repo.CurrentLinkTarget.Should().Be(folder);
+        File.ReadAllText(Path.Combine(folder, "mappings.xml")).Should().Be("<kept />");
+        File.Exists(image).Should().BeTrue();
+    }
+
+    [Fact]
+    public void ARebuildOfADeletedVersionThatStopsHalfWay_DoesNotCountAsInstalled()
+    {
+        // With the dead link left in place, it would name the half-built folder, and the next run would call
+        // that one "already published".
+        using var repo = new FakeRepo();
+        repo.Build().ExitCode.Should().Be(0);
+        var folder = repo.VersionFolder("0.11.0.2483");
+        FakeRepo.DeleteVersion(folder);
+        var broken = repo.Build(before: "$env:FAKE_PUBLISH_FAILS = '1'");
+        broken.ExitCode.Should().Be(1);
+        broken.Output.Should().Contain("opens nothing until a build succeeds").And.NotContain("The current version is unchanged");
+        File.Exists(Path.Combine(folder, ExeName)).Should().BeTrue("the publish got that far");
+        repo.CurrentLinkTarget.Should().BeNull();
+
+        var result = repo.Build();
+
+        result.ExitCode.Should().Be(0, result.Output);
+        repo.CurrentLinkTarget.Should().Be(folder);
+        FakeRepo.IsMarkedComplete(folder).Should().BeTrue();
+    }
+
+    [Fact]
+    public void ADeadLinkThatCannotBeRemoved_IsNamed()
+    {
+        using var repo = new FakeRepo();
+        repo.Build().ExitCode.Should().Be(0);
+        FakeRepo.DeleteVersion(repo.VersionFolder("0.11.0.2483"));
+
+        var result = repo.Build(before: "$env:FAKE_LINK_STAYS = '1'");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain($"Could not remove the link {repo.CurrentLink}");
+        Directory.Exists(repo.VersionFolder("0.11.0.2483")).Should().BeFalse();
+    }
+
+    [Fact]
+    public void ACurrentVersionWithoutItsExe_IsBuiltAgain_AndKeepsTheMappingsSavedInIt()
+    {
+        // A virus scanner can take the exe alone. The folder is cleaned for the rebuild, and its mappings.xml was
+        // saved next to the app and is in no other place yet.
+        using var repo = new FakeRepo();
+        repo.Build().ExitCode.Should().Be(0);
+        var folder = repo.VersionFolder("0.11.0.2483");
+        File.WriteAllText(Path.Combine(folder, "mappings.xml"), "<saved here />");
+        File.WriteAllText(Path.Combine(folder, "outputs", "canvas-0001.png"), "an image");
+        File.Delete(Path.Combine(folder, ExeName));
+
+        var result = repo.Build();
+
+        result.ExitCode.Should().Be(0, result.Output);
+        File.Exists(Path.Combine(repo.CurrentLink, ExeName)).Should().BeTrue();
+        File.ReadAllText(Path.Combine(folder, "mappings.xml")).Should().Be("<saved here />");
+        File.ReadAllText(Path.Combine(repo.DataDir, "mappings.xml")).Should().Be("<saved here />");
+        File.Exists(Path.Combine(repo.DataDir, "outputs", "canvas-0001.png")).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(@"outputs\canvas-0001.png", "is a real folder with files in it")]
+    [InlineData("mappings.xml", "is not the one your versions share")]
+    [InlineData("Diffusion_Nexus-core.db", "is a database DiffusionNexus keeps beside its exe")]
+    [InlineData("Diffusion_Nexus-core.db-wal", "is a database DiffusionNexus keeps beside its exe")]
+    public void AHalfBuiltVersionSomebodySavedIn_IsNotCleaned(string file, string message)
+    {
+        // Started by hand before the data was linked, the app saves into the folder itself. The next run of the
+        // commit would clean it, images and all.
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_PUBLISH_FAILS = '1'").ExitCode.Should().Be(1);
+        var folder = repo.VersionFolder("0.11.0.2483");
+        var saved = Path.Combine(folder, file);
+        Directory.CreateDirectory(Path.GetDirectoryName(saved)!);
+        File.WriteAllText(saved, "the user's");
+        repo.ForgetCalls();
+
+        var result = repo.Build();
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain(message);
+        repo.Calls.Should().NotContain(call => call.StartsWith("dotnet build"), "a refusal does not wait for the tests");
+        File.ReadAllText(saved).Should().Be("the user's");
+        File.Exists(Path.Combine(folder, ExeName)).Should().BeTrue("nothing in the folder is touched");
+    }
+
+    [Theory]
+    [InlineData("''")]
+    [InlineData("' '")]
+    public void AnEmptyInstallDir_StopsBeforeAnythingIsBuilt(string installDir)
+    {
+        // An empty variable after -InstallDir asked for a test build and got the real stable one.
+        using var repo = new FakeRepo();
+
+        var result = repo.Build($"-InstallDir {installDir}");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain("-InstallDir is empty");
+        repo.Calls.Should().BeEmpty();
+        Directory.GetFileSystemEntries(repo.Root).Should().BeEmpty();
+    }
+
+    [Fact]
+    public void TheStableRoot_IsTheOneTheEnvironmentVariableNames_WithItsData()
+    {
+        // A PC without E:. Every check goes by the same folder, and so does the data beside the versions.
+        using var repo = new FakeRepo();
+        var elsewhere = Directory.CreateDirectory(Path.Combine(repo.Outside, "stable here")).FullName;
+        var saved = repo.SavedRoot(elsewhere);
+
+        var result = repo.Build(before: saved);
+        var oneOff = repo.Build($"-InstallDir '{Path.Combine(elsewhere, "test")}'", before: saved);
+        var inTheBuiltInRoot = repo.Build($"-InstallDir '{Path.Combine(repo.Root, "test")}'", before: saved);
+
+        result.ExitCode.Should().Be(0, result.Output);
+        var folder = Path.Combine(elsewhere, "DiffusionNexus-0.11.0.2483");
+        File.Exists(Path.Combine(folder, ExeName)).Should().BeTrue();
+        new DirectoryInfo(Path.Combine(elsewhere, "DiffusionNexus")).LinkTarget.Should().Be(folder);
+        new DirectoryInfo(Path.Combine(folder, "outputs")).LinkTarget.Should().Be(Path.Combine(elsewhere, "DiffusionNexus-data", "outputs"));
+        repo.Calls.Should().Contain("shortcut " + Path.Combine(elsewhere, "DiffusionNexus"));
+        Directory.GetFileSystemEntries(repo.Root).Should().BeEmpty();
+        // The built-in root too: the versions built before the variable was set, and their data, are still in it.
+        oneOff.ExitCode.Should().Be(1);
+        oneOff.Output.Should().Contain($"must be outside the stable root ({elsewhere})");
+        inTheBuiltInRoot.ExitCode.Should().Be(1);
+        inTheBuiltInRoot.Output.Should().Contain($"must be outside the stable root ({repo.Root})");
+    }
+
+    [Fact]
+    public void AfterTheStableRootWasChanged_TheBuildSaysWhereTheDataIs_AndLeavesItThere()
+    {
+        // The new root starts without the images and the mappings of the builds before. Nothing is copied, and
+        // the advice it gives has to work: the next build shares the file that was put next to the app.
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        var oldMappings = Path.Combine(repo.CurrentLink, "mappings.xml");
+        var oldImage = Path.Combine(repo.DataDir, "outputs", "canvas-0001.png");
+        File.WriteAllText(oldMappings, "<mine />");
+        File.WriteAllText(oldImage, "an image");
+        var elsewhere = Directory.CreateDirectory(Path.Combine(repo.Outside, "stable here")).FullName;
+        var saved = repo.SavedRoot(elsewhere);
+        var newMappings = Path.Combine(elsewhere, "DiffusionNexus", "mappings.xml");
+
+        var first = repo.Build(before: $"{saved}; $env:FAKE_COMMIT_COUNT = '101'");
+
+        first.ExitCode.Should().Be(0, first.Output);
+        first.Output.Should().Contain("still in " + oldMappings).And.Contain("copy that file to " + newMappings);
+        first.Output.Should().Contain("stay in " + Path.Combine(repo.DataDir, "outputs"));
+        File.ReadAllText(oldMappings).Should().Be("<mine />");
+        File.Exists(oldImage).Should().BeTrue();
+        File.Exists(newMappings).Should().BeFalse();
+
+        File.Copy(oldMappings, newMappings);
+        File.WriteAllText(Path.Combine(elsewhere, "DiffusionNexus", "outputs", "canvas-0002.png"), "an image");
+        var second = repo.Build(before: $"{saved}; $env:FAKE_COMMIT_COUNT = '102'");
+
+        second.ExitCode.Should().Be(0, second.Output);
+        File.ReadAllText(Path.Combine(elsewhere, "DiffusionNexus-0.11.0.102", "mappings.xml")).Should().Be("<mine />");
+        File.ReadAllText(Path.Combine(elsewhere, "DiffusionNexus-data", "mappings.xml")).Should().Be("<mine />");
+        second.Output.Should().NotContain("earlier builds");
+    }
+
+    [Fact]
+    public void ABuildInTheSameRootAsEver_SaysNothingAboutEarlierData()
+    {
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        File.WriteAllText(Path.Combine(repo.DataDir, "mappings.xml"), "<deleted in the app since />");
+
+        var result = repo.Build(before: $"$env:FAKE_COMMIT_COUNT = '101'; $env:FAKE_SHORTCUT_TARGET = '{Path.Combine(repo.CurrentLink, ExeName)}'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        result.Output.Should().NotContain("earlier builds");
+    }
+
+    [Fact]
+    public void MappingsDeletedInTheEarlierRoot_AreNotOfferedAgain()
+    {
+        // The shared file there still has the old content: what the current version there has is what counts.
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        File.WriteAllText(Path.Combine(repo.DataDir, "mappings.xml"), "<deleted in the app since />");
+        var ask = $"$left = Get-LeftBehindData '{repo.Root}' '{repo.Outside}' '{repo.Outside}'; \"[$($left.Mappings)]\"";
+
+        var withItsVersion = repo.RunCommon(ask);
+        FakeRepo.DeleteVersion(repo.VersionFolder("0.11.0.100"));
+        var withoutAnyVersion = repo.RunCommon(ask);
+
+        // The root the Start Menu opened until now is named also when this one has its own, but not for the same file.
+        File.WriteAllText(Path.Combine(repo.Outside, "mappings.xml"), "<deleted in the app since />");
+        var same = repo.RunCommon(ask.Replace("$left = Get-LeftBehindData", "$left = Get-LeftBehindData -Always"));
+        File.WriteAllText(Path.Combine(repo.Outside, "mappings.xml"), "<others />");
+        var others = repo.RunCommon(ask.Replace("$left = Get-LeftBehindData", "$left = Get-LeftBehindData -Always"));
+
+        Lines(same.Output).Should().Equal("[]");
+        Lines(others.Output).Should().Equal($"[{Path.Combine(repo.DataDir, "mappings.xml")}]");
+        Lines(withItsVersion.Output).Should().Equal("[]");
+        Lines(withoutAnyVersion.Output).Should().Equal($"[{Path.Combine(repo.DataDir, "mappings.xml")}]");
+    }
+
+    [Fact]
+    public void AnAppStillRunningFromTheEarlierRoot_IsNamedAtTheEnd()
+    {
+        using var repo = new FakeRepo();
+        repo.Build(before: "$env:FAKE_COMMIT_COUNT = '100'").ExitCode.Should().Be(0);
+        var exe = Path.Combine(repo.CurrentLink, ExeName);
+        var elsewhere = Directory.CreateDirectory(Path.Combine(repo.Outside, "stable here")).FullName;
+
+        var result = repo.Build(before: $"{repo.SavedRoot(elsewhere)}; $env:FAKE_COMMIT_COUNT = '101'; $env:FAKE_RUNNING_FROM = '{exe}'");
+
+        result.ExitCode.Should().Be(0, result.Output);
+        Lines(result.Output).Count(line => line.Contains("is still running from " + exe)).Should().Be(1, result.Output);
+    }
+
+    [Fact]
+    public void AStableRootInsideTheRepo_IsRefusedByItsOwnName()
+    {
+        using var repo = new FakeRepo();
+        var inside = Path.Combine(repo.Repo, "stable");
+
+        var result = repo.Build(before: repo.SavedRoot(inside));
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain("which is inside the repo").And.NotContain("-InstallDir");
+        Directory.Exists(inside).Should().BeFalse();
+    }
+
+    [Fact]
+    public void AStableRootWithACloneInTheLinksPlace_IsRefused()
+    {
+        // A root such as D:\Repos: the link could not be made, and CodeSwitchX's Yard would never see the build.
+        using var repo = new FakeRepo();
+        var file = Path.Combine(Directory.CreateDirectory(repo.CurrentLink).FullName, "DiffusionNexus.sln");
+        File.WriteAllText(file, "x");
+
+        var result = repo.Build();
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain($"{repo.CurrentLink} is a folder of its own there");
+        repo.Calls.Should().NotContain(call => call.StartsWith("dotnet "));
+        File.Exists(file).Should().BeTrue();
+        Directory.GetFileSystemEntries(repo.Root).Should().Equal(repo.CurrentLink);
+    }
+
+    [Fact]
+    public void AStableRootThatCannotHoldALink_StopsBeforeTheBuild()
+    {
+        // A network share or an exFAT drive: the build would run for minutes, publish and only then fail, every time.
+        using var repo = new FakeRepo();
+
+        var result = repo.Build(before: $"$env:FAKE_NO_JUNCTION_TO = '{repo.Root}'");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain("no folder link can be made there");
+        repo.Calls.Should().NotContain(call => call.StartsWith("dotnet "));
+        Directory.GetFileSystemEntries(repo.Root).Should().BeEmpty();
+    }
+
+    [Fact]
+    public void TheTrialLink_IsGoneAfterwards()
+    {
+        using var repo = new FakeRepo();
+
+        repo.RunCommon($"Assert-InstallRootUsable '{repo.Root}'").ExitCode.Should().Be(0);
+
+        Directory.GetFileSystemEntries(repo.Root).Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("StableVersion", "which is not a full path")]
+    [InlineData("<missing drive>:StableVersion", "which is not a full path")]
+    [InlineData(@"<missing drive>:\StableVersion", "this PC cannot open")]
+    public void AStableRootThatCannotBeUsed_StopsBeforeAnythingIsBuilt(string root, string message)
+    {
+        // Only a drive that is not there, and run from this test's own folder: with a check gone, the build must not
+        // go to a real folder of this PC.
+        using var repo = new FakeRepo();
+        root = root.Replace("<missing drive>", MissingDrive()[..1]);
+
+        var result = repo.Build(before: $"Set-Location -LiteralPath '{repo.Outside}'; {repo.SavedRoot(root)}");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain(message).And.Contain("Settings > Yard");
+        result.Output.Should().Contain($"'{Environment.GetEnvironmentVariable("SystemDrive")}\\StableVersion'", "an example on a drive that is there");
+        repo.Calls.Should().NotContain(call => call.StartsWith("dotnet "));
+    }
+
+    [Theory]
+    [InlineData("  ", @"E:\Default")]
+    [InlineData(@" D:\Mine ", @"D:\Mine")]
+    public void ABlankEnvironmentVariable_MeansTheDefaultRoot(string saved, string root)
+    {
+        using var repo = new FakeRepo();
+
+        var result = repo.RunCommon($"Get-StableRoot '{repo.RootVariable}' 'E:\\Default'", before: repo.SavedRoot(saved));
+
+        Lines(result.Output).Should().Equal(root);
+    }
+
+    [Fact]
+    public void AOneOffBuildOntoADriveThatIsNotThere_SaysSo()
+    {
+        using var repo = new FakeRepo();
+        var drive = MissingDrive();
+
+        var result = repo.Build($"-InstallDir '{drive}Builds\\test'");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().Contain($"This PC cannot open {drive}").And.Contain(@"\Builds\DiffusionNexus-test""");
+        repo.Calls.Should().NotContain(call => call.StartsWith("dotnet "));
+    }
+
+    [Fact]
+    public void AOneOffBuild_WorksOnAPcWithoutTheDriveOfTheStableRoot()
+    {
+        // Join-Path fails on a drive that is not there, and the one-off ended with PowerShell's own error: it asks
+        // for the stable version's mappings.
+        using var repo = new FakeRepo();
+        var folder = Path.Combine(repo.Outside, "DiffusionNexus-test");
+
+        var result = repo.Build($"-InstallDir '{folder}'", before: repo.SavedRoot(MissingDrive() + "StableVersion"));
+
+        result.ExitCode.Should().Be(0, result.Output);
+        File.Exists(Path.Combine(folder, ExeName)).Should().BeTrue();
+    }
+
+    [Fact]
+    public void UntrackedFiles_AreAskedForWhateverGitIsSetTo()
+    {
+        // status.showUntrackedFiles=no hides a new file that was never added, and the SDK builds it all the same.
+        using var repo = new FakeRepo();
+
+        repo.Build().ExitCode.Should().Be(0);
+        repo.Build($"-InstallDir '{Path.Combine(repo.Outside, "DiffusionNexus-test")}'").ExitCode.Should().Be(0);
+
+        repo.Calls.Where(call => call.StartsWith("git status")).Should().Equal(
+            Enumerable.Repeat("git status --porcelain --untracked-files=normal", 2));
+    }
+
+    /// <summary>A drive letter this PC has nothing on.</summary>
+    private static string MissingDrive() =>
+        "QWYZXVUTSRPONMLKJ".First(letter => !Directory.Exists($@"{letter}:\")) + @":\";
 
     [Fact]
     public void ANewCommit_GetsANewFolder_AndTheOldOneStillSavesIntoTheSharedOutputs()
@@ -1194,10 +2387,19 @@ public abstract class BuildScriptTestBase
             Root = Directory.CreateDirectory(Path.Combine(_temp.Path, "stable")).FullName;
             Outside = Directory.CreateDirectory(Path.Combine(_temp.Path, "builds")).FullName;
             var scripts = Directory.CreateDirectory(Path.Combine(Repo, "Scripts")).FullName;
-            File.Copy(Path.Combine(Pwsh.ScriptsFolder, "build.ps1"), Path.Combine(scripts, "build.ps1"));
-            File.WriteAllText(
-                Path.Combine(scripts, "_common.ps1"),
-                File.ReadAllText(Path.Combine(Pwsh.ScriptsFolder, "_common.ps1")) + Fakes);
+            foreach (var script in new[] { "build.ps1", "build.cmd", "_started-by-explorer.ps1" })
+            {
+                File.Copy(Path.Combine(Pwsh.ScriptsFolder, script), Path.Combine(scripts, script));
+            }
+
+            // The root is put in where the script names its default, so what the script makes of it runs too. The
+            // variable gets a name of this test's own: on a PC that has the real one set, the build would go to the
+            // real stable root.
+            var common = Replaced(File.ReadAllText(Path.Combine(Pwsh.ScriptsFolder, "_common.ps1")), @"= 'E:\StableVersion'", $"= '{Root}'");
+            common = Replaced(common, "= 'STABLE_VERSION_ROOT'", $"= '{RootVariable}'");
+            // What is saved for the user is stood in for: a test must not write to this PC's own environment variables.
+            common = Replaced(common, "[Environment]::GetEnvironmentVariable($Variable, 'User')", "[Environment]::GetEnvironmentVariable(\"saved_$Variable\")");
+            File.WriteAllText(Path.Combine(scripts, "_common.ps1"), common + Fakes);
             var project = Directory.CreateDirectory(Path.Combine(Repo, "DiffusionNexus.UI")).FullName;
             File.WriteAllText(Path.Combine(project, "DiffusionNexus.UI.csproj"), "<Project />");
             File.WriteAllText(Path.Combine(Repo, "LICENSE"), "MIT");
@@ -1205,7 +2407,20 @@ public abstract class BuildScriptTestBase
             File.WriteAllText(Props, OriginalProps);
         }
 
-        private string Repo => Path.Combine(_temp.Path, "repo");
+        /// <summary>The environment variable this repo's scripts read the stable root from.</summary>
+        public string RootVariable { get; } = "DNX_TEST_ROOT_" + Guid.NewGuid().ToString("N");
+
+        /// <summary>For a run's "before": the user has this stable root saved.</summary>
+        public string SavedRoot(string folder) => $"$env:saved_{RootVariable} = '{folder}'";
+
+        /// <summary>A default this test could not take out would be the real stable root: no build then.</summary>
+        private static string Replaced(string text, string old, string replacement)
+        {
+            Regex.Count(text, Regex.Escape(old)).Should().Be(1, $"_common.ps1 has to say {old}");
+            return text.Replace(old, replacement);
+        }
+
+        public string Repo => Path.Combine(_temp.Path, "repo");
 
         private string Log => Path.Combine(_temp.Path, "calls.log");
 
@@ -1225,6 +2440,13 @@ public abstract class BuildScriptTestBase
 
         public string[] Calls => File.Exists(Log) ? File.ReadAllLines(Log) : [];
 
+        public void ForgetCalls() => File.Delete(Log);
+
+        /// <summary>What the last Start Menu entry opens. A text file stands in for the .lnk.</summary>
+        public string ShortcutTarget => File.ReadAllText(Entry).Trim();
+
+        private string Entry => Path.Combine(_temp.Path, "entry.txt");
+
         public string PropsText => File.ReadAllText(Props);
 
         public string VersionFolder(string version) => Path.Combine(Root, $"DiffusionNexus-{version}");
@@ -1232,9 +2454,30 @@ public abstract class BuildScriptTestBase
         public static bool IsMarkedComplete(string folder) =>
             Regex.IsMatch(File.ReadAllText(Path.Combine(folder, MarkerName)), "\"complete\":\\s*true");
 
-        /// <summary>Runs the real build.ps1 against this repo. <paramref name="before"/> sets the fakes' switches.</summary>
-        public PwshResult Build(string arguments = "", string before = "") =>
-            Pwsh.Run($"{before}\n& '{Path.Combine(Repo, "Scripts", "build.ps1")}' {arguments}");
+        /// <summary>Deletes a version folder as the Explorer does: the outputs link in it goes, never what it leads to.</summary>
+        public static void DeleteVersion(string folder)
+        {
+            Directory.Delete(Path.Combine(folder, "outputs"));
+            Directory.Delete(folder, recursive: true);
+        }
+
+        /// <summary>Runs <paramref name="command"/> after this repo's _common.ps1.</summary>
+        public PwshResult RunCommon(string command, string before = "") =>
+            Pwsh.Run($"{before}\n. '{Path.Combine(Repo, "Scripts", "_common.ps1")}'\n{Pwsh.OrFail(command)}");
+
+        /// <summary>Runs a command line as it was printed, in PowerShell, in the repo.</summary>
+        public PwshResult Paste(string command, string before = "") =>
+            Pwsh.Run($"$env:DIFFUSIONNEXUS_BUILD_PAUSE = 'never'; {before}\nSet-Location -LiteralPath '{Repo}'\n{command}");
+
+        /// <summary>Runs the real build.cmd of this repo in a real cmd.</summary>
+        public PwshResult BuildThroughCmd(string arguments) =>
+            Cmd.Run($"/c \"\"{Path.Combine(Repo, "Scripts", "build.cmd")}\" {arguments}\"", ("DIFFUSIONNEXUS_BUILD_PAUSE", "never"));
+
+        /// <summary>
+        /// Runs the real build.ps1 against this repo. <paramref name="before"/> sets the fakes' switches.
+        /// </summary>
+        public PwshResult Build(string arguments = "", string before = "", string shell = "pwsh") =>
+            Pwsh.Run($"{before}\n{Pwsh.OrFail($"& '{Path.Combine(Repo, "Scripts", "build.ps1")}' {arguments}")}", shell);
 
         public void Dispose() => _temp.Dispose();
 
@@ -1242,7 +2485,7 @@ public abstract class BuildScriptTestBase
 
 
             # --- test fakes: nothing below reaches outside the test's own folder ---
-            $script:DefaultInstallRoot = '{{Root}}'
+            if ($env:FAKE_EXAMPLE) { $script:OneOffExample = $env:FAKE_EXAMPLE }
             function Write-FakeCall { param([string]$Line) Add-Content -LiteralPath '{{Log}}' -Value $Line }
             function git {
                 $global:LASTEXITCODE = 0
@@ -1267,20 +2510,47 @@ public abstract class BuildScriptTestBase
             }
             function dotnet {
                 $global:LASTEXITCODE = 0
-                if ($args[0] -eq '--version') { return '10.0.0-fake' }
+                Write-FakeCall "in $((Get-Location).ProviderPath)"
+                if ($args[0] -eq '--version') { if ($env:FAKE_SDK_MISSING) { $global:LASTEXITCODE = 155; return '9.0.100 [C:\dotnet\sdk]' }; return '10.0.0-fake' }
                 $versions = @($args | Where-Object { "$_" -like '-p:*Version=*' })
                 Write-FakeCall ((@("dotnet", $args[0], (Split-Path -Leaf $args[1])) + $versions) -join ' ')
+                if ($args[0] -eq 'test' -and $env:FAKE_TEST_WRITES) { Set-Content -LiteralPath $env:FAKE_TEST_WRITES 'the user''s' }
                 if ($args[0] -ne 'publish') { return }
                 $out = $args[[array]::IndexOf($args, '--output') + 1]
                 Write-FakeCall "output $out"
-                if ($env:FAKE_PUBLISH_FAILS) { New-Item -ItemType File -Path (Join-Path $out 'half.dll') -Force | Out-Null; $global:LASTEXITCODE = 1; return }
                 New-Item -ItemType File -Path (Join-Path $out $AppExeName) -Force | Out-Null
+                if ($env:FAKE_PUBLISH_FAILS) { $global:LASTEXITCODE = 1 }
             }
-            function Write-StartMenuShortcut { param([string]$InstallDir) Write-FakeCall "shortcut $InstallDir"; return 'fake.lnk' }
+            function Write-StartMenuShortcut {
+                param([string]$InstallDir)
+                if ($env:FAKE_SHORTCUT_FAILS) { throw 'the Start Menu is read-only' }
+                Write-FakeCall "shortcut $InstallDir"
+                Set-Content -LiteralPath '{{Entry}}' (Join-Path $InstallDir $AppExeName)
+                return 'fake.lnk'
+            }
+            function Get-ShortcutTarget {
+                if ($env:FAKE_SHORTCUT_TARGET) { return $env:FAKE_SHORTCUT_TARGET }
+                if (Test-Path -LiteralPath '{{Entry}}') { return (Get-Content -LiteralPath '{{Entry}}' -Raw).Trim() }
+                return ''
+            }
+            if ($env:FAKE_LINK_STAYS) {
+                function Remove-DirectoryLink {
+                    param([string]$Path)
+                    if ((Split-Path -Leaf $Path) -eq $AppName) { throw 'the link is held' }
+                    [System.IO.Directory]::Delete($Path, $false)
+                }
+            }
+            if ($env:FAKE_NO_JUNCTION_TO) {
+                function New-Item {
+                    if ($args -contains 'Junction' -and $args -contains $env:FAKE_NO_JUNCTION_TO) { throw 'the junction is refused' }
+                    Microsoft.PowerShell.Management\New-Item @args
+                }
+            }
             function Get-AppProcess {
                 param([string]$InstallDir, [switch]$AnyVersion, [string]$InstallRoot)
                 if (-not $env:FAKE_RUNNING_FROM) { return @() }
                 # As the real lookup: through a link, the folder the link leads to right now.
+                if ($AnyVersion -and -not (Test-PathUnder $env:FAKE_RUNNING_FROM $InstallRoot)) { return @() }
                 if (-not $AnyVersion -and -not (Test-SamePath $env:FAKE_RUNNING_FROM (Join-Path (Resolve-FullPath $InstallDir) $AppExeName))) { return @() }
                 return @([pscustomobject]@{ ProcessId = 4242; ExecutablePath = $env:FAKE_RUNNING_FROM })
             }
@@ -1303,7 +2573,13 @@ public abstract class BuildScriptTestBase
 
         /// <summary>Runs <paramref name="command"/> after dot-sourcing _common.ps1, as build.ps1 does.</summary>
         public static PwshResult RunCommon(string command, string shell = "pwsh") =>
-            Run($". '{Path.Combine(ScriptsFolder, "_common.ps1")}'\n{command}", shell);
+            Run($". '{Path.Combine(ScriptsFolder, "_common.ps1")}'\n{OrFail(command)}", shell);
+
+        /// <summary>
+        /// Ends with exit code 99 when <paramref name="command"/>, a single line, ends with PowerShell's own error. Read
+        /// from stdin, the next line would run and end with exit code 0.
+        /// </summary>
+        public static string OrFail(string command) => $"try {{ {command} }} catch {{ \"unhandled: $_\"; exit 99 }}";
 
         public static PwshResult Run(string script, string shell = "pwsh") =>
             Shell.Run(shell, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command -", script + "\nexit $LASTEXITCODE\n");
