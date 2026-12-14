@@ -21,6 +21,44 @@ The stable build:
 
 Older versions stay beside the new one. Delete them by hand when you like.
 
+### Another folder than `E:\StableVersion`
+
+A PC without a drive `E:` names another folder in the user environment variable
+`STABLE_VERSION_ROOT`. CodeSwitchX sets it under Settings > Yard, for all its apps at once. By hand:
+
+```powershell
+[Environment]::SetEnvironmentVariable('STABLE_VERSION_ROOT', 'D:\StableVersion', 'User')
+```
+
+Wherever this page says `E:\StableVersion`, it then means that folder. The script reads the saved
+value, so a terminal that was open before the change uses the new folder too. Before anything is
+built, it stops when the value is no full path, when the drive is not there, when the folder is
+inside the repo, when it holds a real folder named `DiffusionNexus` (a clone of this repo, say), and
+when no folder link can be made in it (a network share, an exFAT drive).
+
+### When the stable folder changes
+
+Nothing is moved, copied or deleted. The versions you built before stay in the old folder, and **so
+does their data**, in `<old folder>\DiffusionNexus-data`. The database and the settings are the same
+everywhere, but the first version in the new folder starts with no Canvas images of its own and
+without LoRA sort's custom mappings. The script says at its end where the old ones are. It knows
+`E:\StableVersion` and the folder the Start Menu entry opened until then.
+
+- **The mappings:** close DiffusionNexus and copy `mappings.xml` from `<old folder>\DiffusionNexus` to
+  `<new folder>\DiffusionNexus`, next to the app and not into the data folder. The next build shares
+  it from there. Once both folders have such a file, the script no longer mentions it, and each
+  folder's versions keep their own.
+- **The images:** you can leave them where they are. The Generation Gallery still shows them from
+  `<old folder>\DiffusionNexus\outputs`, as long as that link and the version folder it opens are
+  there. To move them, move everything in `<old folder>\DiffusionNexus-data\outputs` to
+  `<new folder>\DiffusionNexus-data\outputs`, with the `.favorites.json` that holds your favorites
+  (do not overwrite one that is there already). The gallery keeps its tags and your own SFW/NSFW
+  ratings by the path of a file, so moved images lose those.
+- **A taskbar pin** made before still opens the version in the old folder. Unpin it and pin the Start
+  Menu entry again.
+
+Delete the old folder only when you have what you want from its `DiffusionNexus-data`.
+
 ### The version
 
 The version is the `Major.Minor.Build` the next release will get, plus the number of commits on
@@ -29,7 +67,8 @@ repo is exactly as it was afterwards. `develop` takes commits only through PRs, 
 stamps the revision on `main` the same way, from the run number.
 
 Each new commit on `develop` gets a new number, so it gets a new folder. Building the same commit
-twice is refused: that folder is the version the Start Menu opens. Merge something new first.
+twice is refused: that folder is the version the Start Menu opens. Merge something new first. A
+version whose folder or exe you deleted is built again.
 
 ### What it refuses
 
@@ -41,6 +80,9 @@ twice is refused: that folder is the version the Start Menu opens. Merge somethi
 - **A shallow clone.** Its commit count is not the real one. `git fetch --unshallow`.
 - **A folder that is not ours.** Every folder the script publishes into gets a
   `diffusionnexus-install.json` marker. Nothing is ever deleted from a folder without one.
+- **A half-built version that holds your files.** Somebody started it by hand and saved images or
+  mappings in it. Those are never cleaned away; the script names them and stops.
+- **An empty `-InstallDir`.** It is no stable build.
 
 ### A running DiffusionNexus
 
@@ -94,7 +136,7 @@ to force the wait.
 
 ```powershell
 .\Scripts\build.ps1                                                  # the next stable version
-.\Scripts\build.ps1 -InstallDir E:\Builds\DiffusionNexus-test -SkipTests   # try this branch
+.\Scripts\build.ps1 -InstallDir C:\Builds\DiffusionNexus-test -SkipTests   # try this branch
 ```
 
 ### What it does not do
